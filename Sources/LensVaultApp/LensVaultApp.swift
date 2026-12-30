@@ -1533,8 +1533,26 @@ struct SettingsView: View {
     }
 }
 
+final class LensVaultAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        DispatchQueue.main.async {
+            NSApp.activate(ignoringOtherApps: true)
+            NSApp.windows.first?.makeKeyAndOrderFront(nil)
+        }
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if !flag {
+            NSApp.windows.first?.makeKeyAndOrderFront(nil)
+        }
+        return true
+    }
+}
+
 @main
 struct LensVaultApp: App {
+    @NSApplicationDelegateAdaptor(LensVaultAppDelegate.self) private var appDelegate
     @StateObject private var viewModel = LensVaultViewModel()
     private let quickSearch = QuickSearchPanelController()
     private let hotKeyManager = GlobalHotKeyManager()
