@@ -21,6 +21,13 @@ public final class DatabaseStore {
     private var db: OpaquePointer?
     public let path: String
 
+    private static let baseSelectColumns = """
+        id, source_type, ph_asset_local_identifier, file_path, filename,
+        file_size, sha256, is_icloud_only, has_faces, is_favorite,
+        is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at,
+        is_hidden, latitude, longitude
+        """
+
     public static var defaultDatabaseURL: URL {
         let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
@@ -69,18 +76,24 @@ public final class DatabaseStore {
             transcript_text TEXT NOT NULL DEFAULT '',
             created_at REAL NOT NULL,
             modified_at REAL NOT NULL,
-            is_hidden INTEGER NOT NULL DEFAULT 0
+            is_hidden INTEGER NOT NULL DEFAULT 0,
+            feature_print BLOB,
+            latitude REAL,
+            longitude REAL
         );
         """)
 
         // Safe in-place migrations for databases created before newer columns existed.
         _ = try? execute("ALTER TABLE media_items ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0;")
         _ = try? execute("ALTER TABLE media_items ADD COLUMN feature_print BLOB;")
+        _ = try? execute("ALTER TABLE media_items ADD COLUMN latitude REAL;")
+        _ = try? execute("ALTER TABLE media_items ADD COLUMN longitude REAL;")
 
         try execute("CREATE INDEX IF NOT EXISTS idx_media_sha256 ON media_items(sha256);")
         try execute("CREATE INDEX IF NOT EXISTS idx_media_created_at ON media_items(created_at DESC);")
         try execute("CREATE INDEX IF NOT EXISTS idx_media_screenshot ON media_items(is_screenshot, created_at DESC);")
         try execute("CREATE INDEX IF NOT EXISTS idx_media_hidden ON media_items(is_hidden, created_at DESC);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_media_geo ON media_items(latitude, longitude);")
 
         try execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
@@ -110,8 +123,9 @@ public final class DatabaseStore {
         INSERT INTO media_items (
             id, source_type, ph_asset_local_identifier, file_path, filename,
             file_size, sha256, is_icloud_only, has_faces, is_favorite,
-            is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at,
+            is_hidden, latitude, longitude
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             source_type=excluded.source_type,
             ph_asset_local_identifier=excluded.ph_asset_local_identifier,
@@ -128,7 +142,9 @@ public final class DatabaseStore {
             transcript_text=excluded.transcript_text,
             created_at=excluded.created_at,
             modified_at=excluded.modified_at,
-            is_hidden=excluded.is_hidden;
+            is_hidden=excluded.is_hidden,
+            latitude=excluded.latitude,
+            longitude=excluded.longitude;
         """
 
         var stmt: OpaquePointer?
@@ -154,6 +170,8 @@ public final class DatabaseStore {
         sqlite3_bind_double(stmt, 15, item.createdAt.timeIntervalSince1970)
         sqlite3_bind_double(stmt, 16, item.modifiedAt.timeIntervalSince1970)
         sqlite3_bind_int(stmt, 17, item.isHidden ? 1 : 0)
+        bindOptionalDouble(stmt, 18, item.latitude)
+        bindOptionalDouble(stmt, 19, item.longitude)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.executeFailed(lastErrorMessage())
@@ -173,6 +191,23 @@ public final class DatabaseStore {
         bindText(stmt, 2, id)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.executeFailed(lastErrorMessage())
+        }
+    }
+
+    public func updateTranscript(id: String, transcript: String) throws {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "UPDATE media_items SET transcript_text = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(lastErrorMessage())
+        }
+        bindText(stmt, 1, transcript)
+        bindText(stmt, 2, id)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw DatabaseError.executeFailed(lastErrorMessage())
+        }
+        if let updated = try fetchItem(id: id) {
+            try deleteFTS(id: id)
+            try insertFTS(updated)
         }
     }
 
@@ -207,9 +242,7 @@ public final class DatabaseStore {
     public func fetchFeaturePrints(includeHidden: Bool = false) throws -> [(item: MediaItem, featurePrintData: Data)] {
         let hiddenFilter = includeHidden ? "" : "AND is_hidden = 0"
         let sql = """
-        SELECT id, source_type, ph_asset_local_identifier, file_path, filename,
-               file_size, sha256, is_icloud_only, has_faces, is_favorite,
-               is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden, feature_print
+        SELECT \(Self.baseSelectColumns), feature_print
         FROM media_items
         WHERE feature_print IS NOT NULL AND is_icloud_only = 0 \(hiddenFilter)
         ORDER BY created_at DESC;
@@ -221,8 +254,8 @@ public final class DatabaseStore {
         }
         var results: [(MediaItem, Data)] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let item = parseRow(stmt), let blob = sqlite3_column_blob(stmt, 17) else { continue }
-            let byteCount = Int(sqlite3_column_bytes(stmt, 17))
+            guard let item = parseRow(stmt), let blob = sqlite3_column_blob(stmt, 19) else { continue }
+            let byteCount = Int(sqlite3_column_bytes(stmt, 19))
             guard byteCount > 0 else { continue }
             let data = Data(bytes: blob, count: byteCount)
             results.append((item, data))
@@ -236,12 +269,7 @@ public final class DatabaseStore {
     }
 
     public func fetchItem(id: String) throws -> MediaItem? {
-        let sql = """
-        SELECT id, source_type, ph_asset_local_identifier, file_path, filename,
-               file_size, sha256, is_icloud_only, has_faces, is_favorite,
-               is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden
-        FROM media_items WHERE id = ? LIMIT 1;
-        """
+        let sql = "SELECT \(Self.baseSelectColumns) FROM media_items WHERE id = ? LIMIT 1;"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -256,11 +284,29 @@ public final class DatabaseStore {
 
     public func fetchAll(limit: Int = 200, includeHidden: Bool = false) throws -> [MediaItem] {
         let whereClause = includeHidden ? "" : "WHERE is_hidden = 0"
+        let sql = "SELECT \(Self.baseSelectColumns) FROM media_items \(whereClause) ORDER BY created_at DESC LIMIT ?;"
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(lastErrorMessage())
+        }
+        sqlite3_bind_int(stmt, 1, Int32(limit))
+        var results: [MediaItem] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let item = parseRow(stmt) {
+                results.append(item)
+            }
+        }
+        return results
+    }
+
+    public func fetchGeotaggedItems(limit: Int = 500, includeHidden: Bool = false) throws -> [MediaItem] {
+        let hiddenFilter = includeHidden ? "" : "AND is_hidden = 0"
         let sql = """
-        SELECT id, source_type, ph_asset_local_identifier, file_path, filename,
-               file_size, sha256, is_icloud_only, has_faces, is_favorite,
-               is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden
-        FROM media_items \(whereClause) ORDER BY created_at DESC LIMIT ?;
+        SELECT \(Self.baseSelectColumns)
+        FROM media_items
+        WHERE latitude IS NOT NULL AND longitude IS NOT NULL \(hiddenFilter)
+        ORDER BY created_at DESC LIMIT ?;
         """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
@@ -278,12 +324,7 @@ public final class DatabaseStore {
     }
 
     public func fetchHiddenItems(limit: Int = 200) throws -> [MediaItem] {
-        let sql = """
-        SELECT id, source_type, ph_asset_local_identifier, file_path, filename,
-               file_size, sha256, is_icloud_only, has_faces, is_favorite,
-               is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden
-        FROM media_items WHERE is_hidden = 1 ORDER BY created_at DESC LIMIT ?;
-        """
+        let sql = "SELECT \(Self.baseSelectColumns) FROM media_items WHERE is_hidden = 1 ORDER BY created_at DESC LIMIT ?;"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -301,12 +342,7 @@ public final class DatabaseStore {
 
     public func listRecentScreenshots(limit: Int = 20, includeHidden: Bool = false) throws -> [MediaItem] {
         let hiddenFilter = includeHidden ? "" : "AND is_hidden = 0"
-        let sql = """
-        SELECT id, source_type, ph_asset_local_identifier, file_path, filename,
-               file_size, sha256, is_icloud_only, has_faces, is_favorite,
-               is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden
-        FROM media_items WHERE is_screenshot = 1 \(hiddenFilter) ORDER BY created_at DESC LIMIT ?;
-        """
+        let sql = "SELECT \(Self.baseSelectColumns) FROM media_items WHERE is_screenshot = 1 \(hiddenFilter) ORDER BY created_at DESC LIMIT ?;"
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -447,6 +483,8 @@ public final class DatabaseStore {
         let sha256 = sqlite3_column_text(stmt, 6).map { String(cString: $0) }
         let ocr = sqlite3_column_text(stmt, 12).map { String(cString: $0) } ?? ""
         let transcript = sqlite3_column_text(stmt, 13).map { String(cString: $0) } ?? ""
+        let lat: Double? = sqlite3_column_type(stmt, 17) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 17)
+        let lon: Double? = sqlite3_column_type(stmt, 18) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 18)
 
         return MediaItem(
             id: String(cString: idPtr),
@@ -464,6 +502,8 @@ public final class DatabaseStore {
             isHidden: sqlite3_column_int(stmt, 16) != 0,
             ocrText: ocr,
             transcriptText: transcript,
+            latitude: lat,
+            longitude: lon,
             createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 14)),
             modifiedAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 15))
         )
@@ -492,6 +532,14 @@ public final class DatabaseStore {
     private func bindOptionalText(_ stmt: OpaquePointer?, _ index: Int32, _ value: String?) {
         if let value {
             sqlite3_bind_text(stmt, index, value, -1, SQLITE_TRANSIENT)
+        } else {
+            sqlite3_bind_null(stmt, index)
+        }
+    }
+
+    private func bindOptionalDouble(_ stmt: OpaquePointer?, _ index: Int32, _ value: Double?) {
+        if let value {
+            sqlite3_bind_double(stmt, index, value)
         } else {
             sqlite3_bind_null(stmt, index)
         }

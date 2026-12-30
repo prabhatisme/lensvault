@@ -295,6 +295,81 @@ import UniformTypeIdentifiers
     #expect(SupportedExportFormat.heic.isNativeImageIOWritable)
 }
 
+@Test func gpsExifExtractionAndPlacesQuery() throws {
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let geoJPG = tempDir.appendingPathComponent("gurugram_trip.jpg")
+    try createGeotaggedJPEG(at: geoJPG, latitude: 28.4595, longitude: 77.0266)
+
+    let extracted = LocationMetadataExtractor.extractCoordinates(from: geoJPG)
+    #expect(extracted != nil)
+    #expect(abs((extracted?.latitude ?? 0) - 28.4595) < 0.001)
+    #expect(abs((extracted?.longitude ?? 0) - 77.0266) < 0.001)
+
+    let isoCoord = LocationMetadataExtractor.parseISO6709("-33.8688+151.2093/")
+    #expect(abs((isoCoord?.latitude ?? 0) - (-33.8688)) < 0.001)
+    #expect(abs((isoCoord?.longitude ?? 0) - 151.2093) < 0.001)
+
+    let store = try DatabaseStore(path: ":memory:")
+    let indexer = MediaIndexer(store: store, enableVision: false)
+    let summary = indexer.indexFolder(at: tempDir)
+    #expect(summary.indexedCount == 1)
+
+    let places = try store.fetchGeotaggedItems(limit: 20)
+    #expect(places.count == 1)
+    #expect(places.first?.filename == "gurugram_trip.jpg")
+
+    let router = MCPToolRouter(store: store)
+    let resp = router.handleJSONLine(#"{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"list_geotagged_media","arguments":{"limit":10}}}"#)
+    #expect(resp.contains("gurugram_trip.jpg"))
+}
+
+@Test func videoTranscriptUpdateUpdatesFTS5Search() throws {
+    let store = try DatabaseStore(path: ":memory:")
+    let video = MediaItem(
+        id: "fs:/tmp/standup.mov",
+        sourceType: .filesystem,
+        filePath: "/tmp/standup.mov",
+        filename: "standup.mov",
+        isVideo: true
+    )
+    try store.upsert(video)
+    try store.updateTranscript(id: video.id, transcript: "Discussed Kubernetes rollout schedule for Friday")
+
+    let hits = try store.searchFTS(query: "Kubernetes")
+    #expect(hits.first?.id == video.id)
+}
+
+private func createGeotaggedJPEG(at url: URL, latitude: Double, longitude: Double) throws {
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let context = CGContext(
+        data: nil,
+        width: 120,
+        height: 120,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    context.setFillColor(CGColor(red: 0.3, green: 0.6, blue: 0.9, alpha: 1.0))
+    context.fill(CGRect(x: 0, y: 0, width: 120, height: 120))
+    let cgImage = context.makeImage()!
+
+    let gps: [CFString: Any] = [
+        kCGImagePropertyGPSLatitude: abs(latitude),
+        kCGImagePropertyGPSLatitudeRef: latitude >= 0 ? "N" : "S",
+        kCGImagePropertyGPSLongitude: abs(longitude),
+        kCGImagePropertyGPSLongitudeRef: longitude >= 0 ? "E" : "W"
+    ]
+    let props: [CFString: Any] = [kCGImagePropertyGPSDictionary: gps]
+
+    let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.jpeg.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(dest, cgImage, props as CFDictionary)
+    #expect(CGImageDestinationFinalize(dest))
+}
+
 private enum TestPattern {
     case stripes
     case circles

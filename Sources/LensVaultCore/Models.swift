@@ -21,8 +21,14 @@ public struct MediaItem: Identifiable, Codable, Equatable, Sendable {
     public let isHidden: Bool
     public let ocrText: String
     public let transcriptText: String
+    public let latitude: Double?
+    public let longitude: Double?
     public let createdAt: Date
     public let modifiedAt: Date
+
+    public var hasLocation: Bool {
+        latitude != nil && longitude != nil
+    }
 
     public init(
         id: String,
@@ -40,6 +46,8 @@ public struct MediaItem: Identifiable, Codable, Equatable, Sendable {
         isHidden: Bool = false,
         ocrText: String = "",
         transcriptText: String = "",
+        latitude: Double? = nil,
+        longitude: Double? = nil,
         createdAt: Date = Date(),
         modifiedAt: Date = Date()
     ) {
@@ -58,6 +66,8 @@ public struct MediaItem: Identifiable, Codable, Equatable, Sendable {
         self.isHidden = isHidden
         self.ocrText = ocrText
         self.transcriptText = transcriptText
+        self.latitude = latitude
+        self.longitude = longitude
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
     }

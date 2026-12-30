@@ -46,6 +46,11 @@ public final class MCPToolRouter {
             name: "list_recent_screenshots",
             description: "List the most recent screenshots indexed by LensVault.",
             inputSchema: ["limit": "integer"]
+        ),
+        MCPToolDefinition(
+            name: "list_geotagged_media",
+            description: "List geotagged photos and videos with GPS coordinates (excludes hidden items).",
+            inputSchema: ["limit": "integer"]
         )
     ]
 
@@ -150,6 +155,13 @@ public final class MCPToolRouter {
                     "screenshots": screenshots.map { serializeItem($0, score: nil) }
                 ])
 
+            case "list_geotagged_media":
+                let limit = arguments["limit"] as? Int ?? 100
+                let geotagged = try store.fetchGeotaggedItems(limit: limit)
+                return encodeToolText(id: id, payload: [
+                    "items": geotagged.map { serializeItem($0, score: nil) }
+                ])
+
             default:
                 return encodeError(id: id, code: -32602, message: "Unknown tool: \(name)")
             }
@@ -174,6 +186,8 @@ public final class MCPToolRouter {
         ]
         if let filePath = item.filePath { dict["filePath"] = filePath }
         if let phID = item.phAssetLocalIdentifier { dict["phAssetLocalIdentifier"] = phID }
+        if let lat = item.latitude { dict["latitude"] = lat }
+        if let lon = item.longitude { dict["longitude"] = lon }
         if let score { dict["score"] = score }
         return dict
     }

@@ -25,7 +25,9 @@ let package = Package(
                 .linkedFramework("Network"),
                 .linkedFramework("AppKit"),
                 .linkedFramework("CoreText"),
-                .linkedFramework("PDFKit")
+                .linkedFramework("PDFKit"),
+                .linkedFramework("Speech"),
+                .linkedFramework("CoreLocation")
             ]
         ),
         .executableTarget(
@@ -35,7 +37,9 @@ let package = Package(
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
                 .linkedFramework("Carbon"),
-                .linkedFramework("LocalAuthentication")
+                .linkedFramework("LocalAuthentication"),
+                .linkedFramework("MapKit"),
+                .linkedFramework("Speech")
             ]
         ),
         .executableTarget(

@@ -3,6 +3,7 @@ import Carbon
 import ImageIO
 import LensVaultCore
 import LocalAuthentication
+import MapKit
 import Photos
 import SwiftUI
 import UniformTypeIdentifiers
@@ -13,6 +14,7 @@ enum SidebarFilter: String, CaseIterable, Identifiable {
     case downloads = "Downloads"
     case videos = "Videos"
     case favorites = "Favorites"
+    case places = "Places"
     case duplicates = "Duplicates"
     case watchedFolders = "Watched Folders"
     case hidden = "Hidden"
@@ -135,9 +137,11 @@ final class LensVaultViewModel: ObservableObject {
     @Published var viewMode: ViewMode = .grid
     @Published var searchQuery: String = ""
     @Published var items: [MediaItem] = []
+    @Published var geotaggedItems: [MediaItem] = []
     @Published var selectedItemIDs: Set<String> = []
     @Published var quickSearchSelectedIndex: Int = 0
     @Published var isHiddenUnlocked: Bool = false
+    @Published var isTranscribing: Bool = false
     @Published var previewItem: MediaItem?
     @Published var duplicateGroups: [DuplicateGroup] = []
     @Published var nearDuplicateGroups: [NearDuplicateGroup] = []
@@ -205,6 +209,40 @@ final class LensVaultViewModel: ObservableObject {
         }
     }
 
+    func transcribeVideo(_ item: MediaItem) {
+        guard let store else { return }
+        guard item.isVideo, let path = item.filePath else {
+            statusMessage = "On-device video transcription requires a local video file."
+            return
+        }
+        let videoURL = URL(fileURLWithPath: path)
+        let dbPath = store.path
+        let itemID = item.id
+        let filename = item.filename
+
+        isTranscribing = true
+        statusMessage = "Transcribing audio on-device for \(filename)..."
+
+        Task {
+            do {
+                let transcript = try await SpeechTranscriber.transcribeVideo(at: videoURL)
+                let bgStore = try DatabaseStore(path: dbPath)
+                try bgStore.updateTranscript(id: itemID, transcript: transcript)
+                isTranscribing = false
+                statusMessage = transcript.isEmpty
+                    ? "No spoken words detected in \(filename)."
+                    : "Transcribed \(filename) on-device (\(transcript.count) chars indexed)."
+                reloadItems()
+                if previewItem?.id == itemID, let updated = try? store.fetchItem(id: itemID) {
+                    previewItem = updated
+                }
+            } catch {
+                isTranscribing = false
+                statusMessage = "Transcription failed: \(error.localizedDescription)"
+            }
+        }
+    }
+
     func copyImageToPasteboard(_ item: MediaItem) -> Bool {
         guard let image = ThumbnailLoader.loadImageSync(for: item, maxPixelSize: 2048) else {
             statusMessage = "Could not load local image for \(item.filename)."
@@ -225,6 +263,18 @@ final class LensVaultViewModel: ObservableObject {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
         statusMessage = "Copied OCR text from \(item.filename) to clipboard."
+        return true
+    }
+
+    func copyTranscriptToPasteboard(_ item: MediaItem) -> Bool {
+        let text = item.transcriptText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            statusMessage = "No video transcript found on \(item.filename)."
+            return false
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        statusMessage = "Copied transcript from \(item.filename) to clipboard."
         return true
     }
 
@@ -260,7 +310,7 @@ final class LensVaultViewModel: ObservableObject {
     func syncApplePhotos() {
         guard let store else { return }
         isIndexing = true
-        statusMessage = "Syncing Apple Photos + Vision OCR & visual feature prints..."
+        statusMessage = "Syncing Apple Photos + Vision OCR, GPS Places & feature prints..."
 
         Task {
             let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
@@ -488,6 +538,13 @@ final class LensVaultViewModel: ObservableObject {
                 return
             }
 
+            if selectedFilter == .places {
+                geotaggedItems = try store.fetchGeotaggedItems(limit: 500)
+                items = geotaggedItems
+                quickSearchSelectedIndex = 0
+                return
+            }
+
             if selectedFilter == .duplicates {
                 rescanDuplicates()
             } else {
@@ -514,6 +571,8 @@ final class LensVaultViewModel: ObservableObject {
                 items = baseItems.filter(\.isVideo)
             case .favorites:
                 items = baseItems.filter(\.isFavorite)
+            case .places:
+                items = geotaggedItems
             case .duplicates:
                 let dupIDs = Set(duplicateGroups.flatMap(\.itemIDs) + nearDuplicateGroups.flatMap(\.itemIDs))
                 items = baseItems.filter { dupIDs.contains($0.id) }
@@ -759,6 +818,12 @@ struct MediaGridCard: View {
                     .frame(height: 130)
 
                 HStack(spacing: 4) {
+                    if item.hasLocation {
+                        Image(systemName: "mappin.and.ellipse")
+                            .font(.caption2)
+                            .padding(4)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
                     if item.hasFaces {
                         Image(systemName: "face.smiling")
                             .font(.caption2)
@@ -785,6 +850,11 @@ struct MediaGridCard: View {
                     .font(.caption2)
                     .foregroundStyle(.secondary)
                     .lineLimit(1)
+            } else if !item.transcriptText.isEmpty {
+                Text(item.transcriptText.replacingOccurrences(of: "\n", with: " "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
             } else {
                 Text(item.sourceType.rawValue)
                     .font(.caption2)
@@ -804,6 +874,52 @@ struct MediaGridCard: View {
         .contentShape(Rectangle())
         .onTapGesture(count: 2) { onDoubleTap() }
         .onTapGesture(count: 1) { onTap() }
+    }
+}
+
+struct PlacesMapWorkspaceView: View {
+    @ObservedObject var viewModel: LensVaultViewModel
+
+    var body: some View {
+        if viewModel.geotaggedItems.isEmpty {
+            ContentUnavailableView(
+                "No Geotagged Photos Yet",
+                systemImage: "map",
+                description: Text("Sync Apple Photos or index folders with EXIF GPS metadata to explore your photos on the map.")
+            )
+        } else {
+            VStack(alignment: .leading, spacing: 10) {
+                Map {
+                    ForEach(viewModel.geotaggedItems) { item in
+                        if let lat = item.latitude, let lon = item.longitude {
+                            Annotation(item.filename, coordinate: CLLocationCoordinate2D(latitude: lat, longitude: lon)) {
+                                Button {
+                                    viewModel.previewItem = item
+                                } label: {
+                                    VStack(spacing: 2) {
+                                        ThumbnailImageView(item: item, maxPixelSize: 80)
+                                            .frame(width: 38, height: 38)
+                                            .overlay(
+                                                RoundedRectangle(cornerRadius: 8)
+                                                    .stroke(Color.white, lineWidth: 2)
+                                            )
+                                            .shadow(radius: 3)
+                                    }
+                                }
+                                .buttonStyle(.plain)
+                            }
+                        }
+                    }
+                }
+                .mapStyle(.standard)
+                .frame(minHeight: 360)
+                .cornerRadius(10)
+
+                Text("\(viewModel.geotaggedItems.count) geotagged item(s) — click any pin to preview")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
     }
 }
 
@@ -953,8 +1069,11 @@ struct DuplicatesWorkspaceView: View {
 
 struct PreviewSheetView: View {
     let item: MediaItem
+    let isTranscribing: Bool
     let onCopyImage: () -> Void
     let onCopyOCR: () -> Void
+    let onCopyTranscript: () -> Void
+    let onTranscribeVideo: () -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -962,18 +1081,30 @@ struct PreviewSheetView: View {
             HStack {
                 Text(item.filename).font(.headline)
                 Spacer()
+                if item.isVideo && item.filePath != nil {
+                    Button(isTranscribing ? "Transcribing..." : "Transcribe Audio") {
+                        onTranscribeVideo()
+                    }
+                    .disabled(isTranscribing)
+                }
                 Button("Copy Image") { onCopyImage() }
                 if !item.ocrText.isEmpty {
                     Button("Copy OCR") { onCopyOCR() }
+                }
+                if !item.transcriptText.isEmpty {
+                    Button("Copy Transcript") { onCopyTranscript() }
                 }
                 Button("Close") { dismiss() }
             }
 
             ThumbnailImageView(item: item, maxPixelSize: 1024)
-                .frame(maxWidth: .infinity, minHeight: 320, maxHeight: 380)
+                .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 360)
 
             HStack(spacing: 12) {
                 Label(item.sourceType.rawValue, systemImage: item.sourceType == .photokit ? "photo.on.rectangle" : "folder")
+                if let lat = item.latitude, let lon = item.longitude {
+                    Label(String(format: "%.4f, %.4f", lat, lon), systemImage: "mappin.and.ellipse")
+                }
                 if item.hasFaces { Label("Faces detected", systemImage: "face.smiling") }
                 if item.isICloudOnly { Label("iCloud-only", systemImage: "icloud") }
                 if item.isHidden { Label("Hidden", systemImage: "lock.fill") }
@@ -990,14 +1121,29 @@ struct PreviewSheetView: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(height: 110)
+                    .frame(height: 100)
+                    .padding(8)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+
+            if !item.transcriptText.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("On-Device Video Transcript").font(.subheadline).fontWeight(.semibold)
+                    ScrollView {
+                        Text(item.transcriptText)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 100)
                     .padding(8)
                     .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 }
             }
         }
         .padding()
-        .frame(width: 660, height: 590)
+        .frame(width: 680, height: 620)
     }
 }
 
@@ -1024,6 +1170,11 @@ struct QuickSearchView: View {
                                 Text(item.filename).font(.headline).lineLimit(1)
                                 if !item.ocrText.isEmpty {
                                     Text(item.ocrText.replacingOccurrences(of: "\n", with: " "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                } else if !item.transcriptText.isEmpty {
+                                    Text(item.transcriptText.replacingOccurrences(of: "\n", with: " "))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -1070,6 +1221,9 @@ struct ContentView: View {
                 HStack {
                     if filter == .hidden {
                         Image(systemName: viewModel.isHiddenUnlocked ? "lock.open.fill" : "lock.fill")
+                            .foregroundStyle(.secondary)
+                    } else if filter == .places {
+                        Image(systemName: "map")
                             .foregroundStyle(.secondary)
                     }
                     Text(filter.rawValue)
@@ -1135,6 +1289,8 @@ struct ContentView: View {
                         .buttonStyle(.borderedProminent)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if viewModel.selectedFilter == .places {
+                    PlacesMapWorkspaceView(viewModel: viewModel)
                 } else if viewModel.selectedFilter == .duplicates {
                     DuplicatesWorkspaceView(viewModel: viewModel)
                 } else if viewModel.items.isEmpty {
@@ -1175,6 +1331,11 @@ struct ContentView: View {
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
                                     Text(item.filename).font(.headline)
+                                    if item.hasLocation {
+                                        Image(systemName: "mappin.and.ellipse")
+                                            .font(.caption2)
+                                            .foregroundStyle(.secondary)
+                                    }
                                     if item.hasFaces {
                                         Text("Faces").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
                                             .background(.quaternary, in: Capsule())
@@ -1188,6 +1349,11 @@ struct ContentView: View {
                                 }
                                 if !item.ocrText.isEmpty {
                                     Text(item.ocrText.replacingOccurrences(of: "\n", with: " "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                } else if !item.transcriptText.isEmpty {
+                                    Text(item.transcriptText.replacingOccurrences(of: "\n", with: " "))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
                                         .lineLimit(1)
@@ -1207,8 +1373,11 @@ struct ContentView: View {
         .sheet(item: $viewModel.previewItem) { item in
             PreviewSheetView(
                 item: item,
+                isTranscribing: viewModel.isTranscribing,
                 onCopyImage: { _ = viewModel.copyImageToPasteboard(item) },
-                onCopyOCR: { _ = viewModel.copyOCRTextToPasteboard(item) }
+                onCopyOCR: { _ = viewModel.copyOCRTextToPasteboard(item) },
+                onCopyTranscript: { _ = viewModel.copyTranscriptToPasteboard(item) },
+                onTranscribeVideo: { viewModel.transcribeVideo(item) }
             )
         }
         .sheet(isPresented: $viewModel.showBatchConvertSheet) {
@@ -1222,6 +1391,12 @@ struct ContentView: View {
         Button("Copy Image") { _ = viewModel.copyImageToPasteboard(item) }
         if !item.ocrText.isEmpty {
             Button("Copy OCR Text") { _ = viewModel.copyOCRTextToPasteboard(item) }
+        }
+        if !item.transcriptText.isEmpty {
+            Button("Copy Transcript") { _ = viewModel.copyTranscriptToPasteboard(item) }
+        }
+        if item.isVideo && item.filePath != nil {
+            Button("Transcribe Audio (On-Device)") { viewModel.transcribeVideo(item) }
         }
         Divider()
         if item.isHidden {

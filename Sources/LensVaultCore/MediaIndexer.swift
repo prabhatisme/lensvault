@@ -95,6 +95,7 @@ public final class MediaIndexer {
                     }
                 }
 
+                let coord = isImage ? LocationMetadataExtractor.extractCoordinates(from: fileURL) : nil
                 let sha256 = try? DuplicateFinder.sha256Hex(for: fileURL)
                 let filename = fileURL.lastPathComponent
                 let lowerName = filename.lowercased()
@@ -118,6 +119,8 @@ public final class MediaIndexer {
                     isHidden: existing?.isHidden ?? false,
                     ocrText: ocrText,
                     transcriptText: existing?.transcriptText ?? "",
+                    latitude: coord?.latitude ?? existing?.latitude,
+                    longitude: coord?.longitude ?? existing?.longitude,
                     createdAt: createdAt,
                     modifiedAt: modifiedAt
                 )
@@ -184,6 +187,8 @@ public final class MediaIndexer {
                 isHidden: existing?.isHidden ?? false,
                 ocrText: ocrText,
                 transcriptText: existing?.transcriptText ?? "",
+                latitude: asset.latitude ?? existing?.latitude,
+                longitude: asset.longitude ?? existing?.longitude,
                 createdAt: asset.createdAt,
                 modifiedAt: asset.modifiedAt
             )

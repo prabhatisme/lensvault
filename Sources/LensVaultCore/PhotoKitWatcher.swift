@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import CoreLocation
 import Foundation
 import Photos
 
@@ -10,6 +11,8 @@ public struct PhotoAssetDescriptor: Equatable, Sendable {
     public let isScreenshot: Bool
     public let isVideo: Bool
     public let isICloudOnly: Bool
+    public let latitude: Double?
+    public let longitude: Double?
     public let createdAt: Date
     public let modifiedAt: Date
 
@@ -20,6 +23,8 @@ public struct PhotoAssetDescriptor: Equatable, Sendable {
         isScreenshot: Bool = false,
         isVideo: Bool = false,
         isICloudOnly: Bool = false,
+        latitude: Double? = nil,
+        longitude: Double? = nil,
         createdAt: Date = Date(),
         modifiedAt: Date = Date()
     ) {
@@ -29,6 +34,8 @@ public struct PhotoAssetDescriptor: Equatable, Sendable {
         self.isScreenshot = isScreenshot
         self.isVideo = isVideo
         self.isICloudOnly = isICloudOnly
+        self.latitude = latitude
+        self.longitude = longitude
         self.createdAt = createdAt
         self.modifiedAt = modifiedAt
     }
@@ -68,6 +75,7 @@ public final class SystemPhotoLibraryProvider: PhotoLibraryProvider {
             let filename = resources.first?.originalFilename ?? "\(asset.localIdentifier).jpg"
             let isScreenshot = asset.mediaSubtypes.contains(.photoScreenshot)
             let isICloudOnly = resources.allSatisfy { ($0.value(forKey: "locallyAvailable") as? Bool) == false }
+            let coord = asset.location?.coordinate
             items.append(
                 PhotoAssetDescriptor(
                     localIdentifier: asset.localIdentifier,
@@ -76,6 +84,8 @@ public final class SystemPhotoLibraryProvider: PhotoLibraryProvider {
                     isScreenshot: isScreenshot,
                     isVideo: asset.mediaType == .video,
                     isICloudOnly: isICloudOnly,
+                    latitude: coord?.latitude,
+                    longitude: coord?.longitude,
                     createdAt: asset.creationDate ?? Date(),
                     modifiedAt: asset.modificationDate ?? asset.creationDate ?? Date()
                 )

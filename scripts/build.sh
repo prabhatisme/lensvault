@@ -51,6 +51,8 @@ cat > "$CONTENTS_DIR/Info.plist" << 'EOF'
     <string>15.0</string>
     <key>NSPhotoLibraryUsageDescription</key>
     <string>LensVault reads your Apple Photos library in place for local search without copying or modifying original files.</string>
+    <key>NSSpeechRecognitionUsageDescription</key>
+    <string>LensVault transcribes your local video audio tracks on-device so you can search spoken words privately.</string>
     <key>NSHighResolutionCapable</key>
     <true/>
 </dict>
