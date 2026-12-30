@@ -15,9 +15,9 @@ fi
 
 echo "==> Building LensVault (release)..."
 cd "$ROOT_DIR"
-swift build -c release "${EXTRA_FLAGS[@]}"
+swift build -c release ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"}
 
-BIN_DIR="$(swift build -c release "${EXTRA_FLAGS[@]}" --show-bin-path)"
+BIN_DIR="$(swift build -c release ${EXTRA_FLAGS[@]+"${EXTRA_FLAGS[@]}"} --show-bin-path)"
 
 echo "==> Packaging LensVault.app..."
 rm -rf "$APP_DIR"
