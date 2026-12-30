@@ -166,8 +166,8 @@ import UniformTypeIdentifiers
         PhotoAssetDescriptor(localIdentifier: "CLOUD-2", filename: "IMG_0002.HEIC", isICloudOnly: true)
     ])
 
-    let synced = try await indexer.syncPhotoLibrary(provider: mock, allowNetworkAccess: false)
-    #expect(synced == 2)
+    let summary = try await indexer.syncPhotoLibrary(provider: mock, allowNetworkAccess: false)
+    #expect(summary.syncedCount == 2)
 
     let cloudItem = try store.fetchItem(id: "pk:CLOUD-2")
     #expect(cloudItem?.isICloudOnly == true)

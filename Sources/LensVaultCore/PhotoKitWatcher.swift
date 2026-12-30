@@ -1,3 +1,5 @@
+import AppKit
+import CoreGraphics
 import Foundation
 import Photos
 
@@ -35,6 +37,13 @@ public struct PhotoAssetDescriptor: Equatable, Sendable {
 /// Protocol boundary so `swift test` runs headless without triggering macOS PhotoKit TCC dialogs.
 public protocol PhotoLibraryProvider: Sendable {
     func fetchAssets(allowNetworkAccess: Bool) async throws -> [PhotoAssetDescriptor]
+    func loadLocalCGImage(localIdentifier: String, maxDimension: CGFloat) -> CGImage?
+}
+
+public extension PhotoLibraryProvider {
+    func loadLocalCGImage(localIdentifier: String, maxDimension: CGFloat) -> CGImage? {
+        nil
+    }
 }
 
 public final class SystemPhotoLibraryProvider: PhotoLibraryProvider {
@@ -73,6 +82,33 @@ public final class SystemPhotoLibraryProvider: PhotoLibraryProvider {
             )
         }
         return items
+    }
+
+    /// Loads a locally cached thumbnail/derivative without triggering iCloud network downloads.
+    public func loadLocalCGImage(localIdentifier: String, maxDimension: CGFloat = 1024) -> CGImage? {
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+        guard let asset = fetched.firstObject else { return nil }
+
+        let options = PHImageRequestOptions()
+        options.isSynchronous = true
+        options.isNetworkAccessAllowed = false
+        options.deliveryMode = .highQualityFormat
+        options.resizeMode = .fast
+
+        var resultCGImage: CGImage?
+        let targetSize = CGSize(width: maxDimension, height: maxDimension)
+        PHImageManager.default().requestImage(
+            for: asset,
+            targetSize: targetSize,
+            contentMode: .aspectFit,
+            options: options
+        ) { image, _ in
+            if let nsImage = image {
+                var rect = NSRect(origin: .zero, size: nsImage.size)
+                resultCGImage = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+            }
+        }
+        return resultCGImage
     }
 }
 

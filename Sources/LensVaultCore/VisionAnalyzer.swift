@@ -1,3 +1,4 @@
+import CoreGraphics
 import Foundation
 import Vision
 
@@ -14,6 +15,16 @@ public struct VisionAnalysisResult: Equatable, Sendable {
 /// Hardware-accelerated Apple Vision OCR and face-presence detection (zero downloads).
 public enum VisionAnalyzer {
     public static func analyzeImage(at url: URL) throws -> VisionAnalysisResult {
+        let handler = VNImageRequestHandler(url: url, options: [:])
+        return try performAnalysis(with: handler)
+    }
+
+    public static func analyzeCGImage(_ cgImage: CGImage) throws -> VisionAnalysisResult {
+        let handler = VNImageRequestHandler(cgImage: cgImage, options: [:])
+        return try performAnalysis(with: handler)
+    }
+
+    private static func performAnalysis(with handler: VNImageRequestHandler) throws -> VisionAnalysisResult {
         var recognizedLines: [String] = []
         let textRequest = VNRecognizeTextRequest { request, _ in
             guard let observations = request.results as? [VNRecognizedTextObservation] else { return }
@@ -24,7 +35,6 @@ public enum VisionAnalyzer {
 
         let faceRequest = VNDetectFaceRectanglesRequest()
 
-        let handler = VNImageRequestHandler(url: url, options: [:])
         try handler.perform([textRequest, faceRequest])
 
         let hasFaces = (faceRequest.results?.isEmpty == false)

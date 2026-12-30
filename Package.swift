@@ -22,7 +22,8 @@ let package = Package(
                 .linkedFramework("CoreServices"),
                 .linkedFramework("ImageIO"),
                 .linkedFramework("AVFoundation"),
-                .linkedFramework("Network")
+                .linkedFramework("Network"),
+                .linkedFramework("AppKit")
             ]
         ),
         .executableTarget(

@@ -1,5 +1,6 @@
 import AppKit
 import Carbon
+import ImageIO
 import LensVaultCore
 import Photos
 import SwiftUI
@@ -17,14 +18,104 @@ enum SidebarFilter: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+enum ViewMode: String, CaseIterable, Identifiable {
+    case grid = "Grid"
+    case list = "List"
+
+    var id: String { rawValue }
+}
+
+final class ThumbnailLoader {
+    static let shared = ThumbnailLoader()
+    private let cache = NSCache<NSString, NSImage>()
+    private let queue = DispatchQueue(label: "io.lensvault.thumbnails", qos: .userInitiated, attributes: .concurrent)
+
+    private init() {
+        cache.countLimit = 400
+    }
+
+    func loadThumbnail(for item: MediaItem, maxPixelSize: Int = 320, completion: @escaping @Sendable (NSImage?) -> Void) {
+        let key = "\(item.id):\(maxPixelSize)" as NSString
+        if let cached = cache.object(forKey: key) {
+            completion(cached)
+            return
+        }
+
+        queue.async { [weak self] in
+            let image: NSImage?
+            switch item.sourceType {
+            case .filesystem:
+                if let path = item.filePath {
+                    image = Self.makeLocalThumbnail(url: URL(fileURLWithPath: path), maxPixelSize: maxPixelSize)
+                } else {
+                    image = nil
+                }
+            case .photokit:
+                if let phID = item.phAssetLocalIdentifier {
+                    image = Self.makePhotoKitThumbnail(localIdentifier: phID, maxPixelSize: maxPixelSize)
+                } else {
+                    image = nil
+                }
+            }
+
+            if let image {
+                self?.cache.setObject(image, forKey: key)
+            }
+            DispatchQueue.main.async {
+                completion(image)
+            }
+        }
+    }
+
+    private static func makeLocalThumbnail(url: URL, maxPixelSize: Int) -> NSImage? {
+        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+        let options: [CFString: Any] = [
+            kCGImageSourceCreateThumbnailFromImageAlways: true,
+            kCGImageSourceThumbnailMaxPixelSize: maxPixelSize,
+            kCGImageSourceCreateThumbnailWithTransform: true
+        ]
+        guard let cgImage = CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary) else {
+            return nil
+        }
+        return NSImage(cgImage: cgImage, size: NSSize(width: cgImage.width, height: cgImage.height))
+    }
+
+    private static func makePhotoKitThumbnail(localIdentifier: String, maxPixelSize: Int) -> NSImage? {
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
+        guard let asset = fetched.firstObject else { return nil }
+
+        let options = PHImageRequestOptions()
+        options.isSynchronous = true
+        options.isNetworkAccessAllowed = false
+        options.deliveryMode = .opportunistic
+        options.resizeMode = .fast
+
+        var result: NSImage?
+        let size = CGSize(width: maxPixelSize, height: maxPixelSize)
+        PHImageManager.default().requestImage(
+            for: asset,
+            targetSize: size,
+            contentMode: .aspectFill,
+            options: options
+        ) { image, _ in
+            if let image {
+                result = image
+            }
+        }
+        return result
+    }
+}
+
 @MainActor
 final class LensVaultViewModel: ObservableObject {
     @Published var selectedFilter: SidebarFilter = .all {
         didSet { reloadItems() }
     }
+    @Published var viewMode: ViewMode = .grid
     @Published var searchQuery: String = ""
     @Published var items: [MediaItem] = []
     @Published var selectedItemIDs: Set<String> = []
+    @Published var previewItem: MediaItem?
     @Published var duplicateGroups: [DuplicateGroup] = []
     @Published var watchedFolders: [String] = []
     @Published var isIndexing: Bool = false
@@ -65,7 +156,7 @@ final class LensVaultViewModel: ObservableObject {
     func syncApplePhotos() {
         guard let store else { return }
         isIndexing = true
-        statusMessage = "Requesting Apple Photos access..."
+        statusMessage = "Syncing Apple Photos + running local Vision OCR..."
 
         Task {
             let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
@@ -77,16 +168,16 @@ final class LensVaultViewModel: ObservableObject {
 
             let dbPath = store.path
             do {
-                let count = try await Task.detached(priority: .userInitiated) {
+                let summary = try await Task.detached(priority: .userInitiated) {
                     let bgStore = try DatabaseStore(path: dbPath)
-                    let indexer = MediaIndexer(store: bgStore, enableVision: false)
+                    let indexer = MediaIndexer(store: bgStore, enableVision: true)
                     return try await indexer.syncPhotoLibrary(
                         provider: SystemPhotoLibraryProvider(),
                         allowNetworkAccess: false
                     )
                 }.value
                 isIndexing = false
-                statusMessage = "Synced \(count) Apple Photos assets (local-only iCloud policy)."
+                statusMessage = "Synced \(summary.syncedCount) Apple Photos (\(summary.ocrProcessedCount) OCR-indexed locally)."
                 reloadItems()
             } catch {
                 isIndexing = false
@@ -126,6 +217,18 @@ final class LensVaultViewModel: ObservableObject {
                 self.statusMessage = "Indexed \(totalIndexed) new/updated, \(totalSkipped) unchanged, \(totalErrors) errors."
                 self.reloadItems()
             }
+        }
+    }
+
+    func toggleSelection(for item: MediaItem, multiSelect: Bool) {
+        if multiSelect {
+            if selectedItemIDs.contains(item.id) {
+                selectedItemIDs.remove(item.id)
+            } else {
+                selectedItemIDs.insert(item.id)
+            }
+        } else {
+            selectedItemIDs = [item.id]
         }
     }
 
@@ -363,6 +466,148 @@ final class GlobalHotKeyManager {
     }
 }
 
+@MainActor
+final class ThumbnailBox: ObservableObject {
+    @Published var image: NSImage?
+}
+
+struct ThumbnailImageView: View {
+    let item: MediaItem
+    let maxPixelSize: Int
+    @StateObject private var box = ThumbnailBox()
+
+    var body: some View {
+        ZStack {
+            RoundedRectangle(cornerRadius: 8)
+                .fill(Color.secondary.opacity(0.14))
+
+            if let image = box.image {
+                Image(nsImage: image)
+                    .resizable()
+                    .scaledToFill()
+            } else {
+                Image(systemName: item.isVideo ? "video.fill" : "photo")
+                    .font(.title2)
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .clipped()
+        .cornerRadius(8)
+        .onAppear {
+            let target = box
+            ThumbnailLoader.shared.loadThumbnail(for: item, maxPixelSize: maxPixelSize) { loaded in
+                Task { @MainActor in
+                    target.image = loaded
+                }
+            }
+        }
+    }
+}
+
+struct MediaGridCard: View {
+    let item: MediaItem
+    let isSelected: Bool
+    let onTap: () -> Void
+    let onDoubleTap: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            ZStack(alignment: .topTrailing) {
+                ThumbnailImageView(item: item, maxPixelSize: 320)
+                    .frame(height: 130)
+
+                HStack(spacing: 4) {
+                    if item.hasFaces {
+                        Image(systemName: "face.smiling")
+                            .font(.caption2)
+                            .padding(4)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                    if item.isICloudOnly {
+                        Image(systemName: "icloud")
+                            .font(.caption2)
+                            .padding(4)
+                            .background(.ultraThinMaterial, in: Circle())
+                    }
+                }
+                .padding(6)
+            }
+
+            Text(item.filename)
+                .font(.caption)
+                .fontWeight(.medium)
+                .lineLimit(1)
+
+            if !item.ocrText.isEmpty {
+                Text(item.ocrText.replacingOccurrences(of: "\n", with: " "))
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else {
+                Text(item.sourceType.rawValue)
+                    .font(.caption2)
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        }
+        .padding(8)
+        .background(
+            RoundedRectangle(cornerRadius: 10)
+                .fill(isSelected ? Color.accentColor.opacity(0.18) : Color.secondary.opacity(0.06))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 10)
+                .stroke(isSelected ? Color.accentColor : Color.clear, lineWidth: 2)
+        )
+        .contentShape(Rectangle())
+        .onTapGesture(count: 2) { onDoubleTap() }
+        .onTapGesture(count: 1) { onTap() }
+    }
+}
+
+struct PreviewSheetView: View {
+    let item: MediaItem
+    @Environment(\.dismiss) private var dismiss
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                Text(item.filename).font(.headline)
+                Spacer()
+                Button("Close") { dismiss() }
+            }
+
+            ThumbnailImageView(item: item, maxPixelSize: 1024)
+                .frame(maxWidth: .infinity, minHeight: 320, maxHeight: 380)
+
+            HStack(spacing: 12) {
+                Label(item.sourceType.rawValue, systemImage: item.sourceType == .photokit ? "photo.on.rectangle" : "folder")
+                if item.hasFaces { Label("Faces detected", systemImage: "face.smiling") }
+                if item.isICloudOnly { Label("iCloud-only", systemImage: "icloud") }
+            }
+            .font(.caption)
+            .foregroundStyle(.secondary)
+
+            if !item.ocrText.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Extracted OCR Text").font(.subheadline).fontWeight(.semibold)
+                    ScrollView {
+                        Text(item.ocrText)
+                            .font(.system(.caption, design: .monospaced))
+                            .textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .frame(height: 110)
+                    .padding(8)
+                    .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
+                }
+            }
+        }
+        .padding()
+        .frame(width: 640, height: 580)
+    }
+}
+
 struct QuickSearchView: View {
     @ObservedObject var viewModel: LensVaultViewModel
 
@@ -375,8 +620,18 @@ struct QuickSearchView: View {
                 }
 
             List(viewModel.items) { item in
-                HStack {
-                    Text(item.filename).font(.headline)
+                HStack(spacing: 10) {
+                    ThumbnailImageView(item: item, maxPixelSize: 96)
+                        .frame(width: 40, height: 40)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(item.filename).font(.headline).lineLimit(1)
+                        if !item.ocrText.isEmpty {
+                            Text(item.ocrText.replacingOccurrences(of: "\n", with: " "))
+                                .font(.caption)
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                        }
+                    }
                     Spacer()
                     Text(item.sourceType.rawValue).font(.caption).foregroundStyle(.secondary)
                 }
@@ -389,6 +644,7 @@ struct QuickSearchView: View {
 
 struct ContentView: View {
     @ObservedObject var viewModel: LensVaultViewModel
+    private let gridColumns = [GridItem(.adaptive(minimum: 160, maximum: 200), spacing: 12)]
 
     var body: some View {
         NavigationSplitView {
@@ -405,6 +661,14 @@ struct ContentView: View {
                             viewModel.reloadItems()
                         }
 
+                    Picker("", selection: $viewModel.viewMode) {
+                        ForEach(ViewMode.allCases) { mode in
+                            Text(mode.rawValue).tag(mode)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    .frame(width: 110)
+
                     Button("Add Folder...") {
                         viewModel.addWatchedFolder()
                     }
@@ -418,11 +682,6 @@ struct ContentView: View {
                         viewModel.exportSelectedToPDF()
                     }
                     .disabled(viewModel.selectedItemIDs.isEmpty)
-
-                    Button("Re-index") {
-                        viewModel.reindexWatchedFolders()
-                    }
-                    .disabled(viewModel.isIndexing || viewModel.watchedFolders.isEmpty)
                 }
 
                 Text(viewModel.statusMessage)
@@ -435,43 +694,80 @@ struct ContentView: View {
                         systemImage: "photo.on.rectangle.angled",
                         description: Text("Add a local folder or click Sync Photos to begin zero-import indexing.")
                     )
+                } else if viewModel.viewMode == .grid {
+                    ScrollView {
+                        LazyVGrid(columns: gridColumns, spacing: 12) {
+                            ForEach(viewModel.items) { item in
+                                MediaGridCard(
+                                    item: item,
+                                    isSelected: viewModel.selectedItemIDs.contains(item.id),
+                                    onTap: {
+                                        let isCmd = NSEvent.modifierFlags.contains(.command)
+                                        viewModel.toggleSelection(for: item, multiSelect: isCmd)
+                                    },
+                                    onDoubleTap: {
+                                        viewModel.previewItem = item
+                                    }
+                                )
+                                .contextMenu { itemContextMenu(for: item) }
+                            }
+                        }
+                        .padding(.vertical, 4)
+                    }
                 } else {
                     List(viewModel.items, selection: $viewModel.selectedItemIDs) { item in
-                        VStack(alignment: .leading, spacing: 4) {
-                            HStack {
-                                Text(item.filename).font(.headline)
-                                if item.hasFaces {
-                                    Text("Faces").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
-                                        .background(.quaternary, in: Capsule())
+                        HStack(spacing: 10) {
+                            ThumbnailImageView(item: item, maxPixelSize: 96)
+                                .frame(width: 44, height: 44)
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack {
+                                    Text(item.filename).font(.headline)
+                                    if item.hasFaces {
+                                        Text("Faces").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(.quaternary, in: Capsule())
+                                    }
+                                    if item.isICloudOnly {
+                                        Text("iCloud-only").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
+                                            .background(.quaternary, in: Capsule())
+                                    }
+                                    Spacer()
+                                    Text(item.sourceType.rawValue).font(.caption).foregroundStyle(.secondary)
                                 }
-                                if item.isICloudOnly {
-                                    Text("iCloud-only").font(.caption2).padding(.horizontal, 6).padding(.vertical, 2)
-                                        .background(.quaternary, in: Capsule())
-                                }
-                                Spacer()
-                                Text(item.sourceType.rawValue).font(.caption).foregroundStyle(.secondary)
-                            }
-                            if !item.ocrText.isEmpty {
-                                Text(item.ocrText).font(.caption).foregroundStyle(.secondary).lineLimit(2)
-                            }
-                        }
-                        .contextMenu {
-                            if item.filePath != nil {
-                                Button("Reveal in Finder") { viewModel.revealInFinder(item) }
-                                Divider()
-                                if !item.isVideo {
-                                    Button("Convert to PNG...") { viewModel.convertItem(item, to: .png) }
-                                    Button("Convert to JPEG...") { viewModel.convertItem(item, to: .jpeg) }
-                                    Button("Convert to HEIC...") { viewModel.convertItem(item, to: .heic) }
+                                if !item.ocrText.isEmpty {
+                                    Text(item.ocrText.replacingOccurrences(of: "\n", with: " "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
                                 }
                             }
                         }
+                        .onTapGesture(count: 2) {
+                            viewModel.previewItem = item
+                        }
+                        .contextMenu { itemContextMenu(for: item) }
                     }
                 }
             }
             .padding()
         }
-        .frame(minWidth: 920, minHeight: 580)
+        .frame(minWidth: 960, minHeight: 620)
+        .sheet(item: $viewModel.previewItem) { item in
+            PreviewSheetView(item: item)
+        }
+    }
+
+    @ViewBuilder
+    private func itemContextMenu(for item: MediaItem) -> some View {
+        Button("Preview & OCR Text") { viewModel.previewItem = item }
+        if item.filePath != nil {
+            Divider()
+            Button("Reveal in Finder") { viewModel.revealInFinder(item) }
+            if !item.isVideo {
+                Button("Convert to PNG...") { viewModel.convertItem(item, to: .png) }
+                Button("Convert to JPEG...") { viewModel.convertItem(item, to: .jpeg) }
+                Button("Convert to HEIC...") { viewModel.convertItem(item, to: .heic) }
+            }
+        }
     }
 }
 

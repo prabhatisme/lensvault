@@ -14,6 +14,16 @@ public struct IndexSummary: Equatable, Sendable {
     }
 }
 
+public struct PhotoSyncSummary: Equatable, Sendable {
+    public let syncedCount: Int
+    public let ocrProcessedCount: Int
+
+    public init(syncedCount: Int, ocrProcessedCount: Int) {
+        self.syncedCount = syncedCount
+        self.ocrProcessedCount = ocrProcessedCount
+    }
+}
+
 public final class MediaIndexer {
     private static let imageExtensions: Set<String> = [
         "jpg", "jpeg", "png", "heic", "heif", "webp", "tif", "tiff", "gif"
@@ -122,31 +132,51 @@ public final class MediaIndexer {
         )
     }
 
-    public func syncPhotoLibrary(provider: PhotoLibraryProvider, allowNetworkAccess: Bool = false) async throws -> Int {
+    public func syncPhotoLibrary(
+        provider: PhotoLibraryProvider,
+        allowNetworkAccess: Bool = false
+    ) async throws -> PhotoSyncSummary {
         let assets = try await provider.fetchAssets(allowNetworkAccess: allowNetworkAccess)
         var synced = 0
+        var ocrProcessed = 0
+
         for asset in assets {
+            let itemID = "pk:\(asset.localIdentifier)"
+            let existing = try store.fetchItem(id: itemID)
+
+            var ocrText = existing?.ocrText ?? ""
+            var hasFaces = existing?.hasFaces ?? false
+
+            if enableVision && !asset.isVideo && ocrText.isEmpty {
+                if let cgImage = provider.loadLocalCGImage(localIdentifier: asset.localIdentifier, maxDimension: 1024),
+                   let analysis = try? VisionAnalyzer.analyzeCGImage(cgImage) {
+                    ocrText = analysis.ocrText
+                    hasFaces = analysis.hasFaces
+                    ocrProcessed += 1
+                }
+            }
+
             let item = MediaItem(
-                id: "pk:\(asset.localIdentifier)",
+                id: itemID,
                 sourceType: .photokit,
                 phAssetLocalIdentifier: asset.localIdentifier,
                 filePath: nil,
                 filename: asset.filename,
-                fileSize: 0,
-                sha256: nil,
+                fileSize: existing?.fileSize ?? 0,
+                sha256: existing?.sha256,
                 isICloudOnly: asset.isICloudOnly,
-                hasFaces: false,
+                hasFaces: hasFaces,
                 isFavorite: asset.isFavorite,
                 isScreenshot: asset.isScreenshot,
                 isVideo: asset.isVideo,
-                ocrText: "",
-                transcriptText: "",
+                ocrText: ocrText,
+                transcriptText: existing?.transcriptText ?? "",
                 createdAt: asset.createdAt,
                 modifiedAt: asset.modifiedAt
             )
             try store.upsert(item)
             synced += 1
         }
-        return synced
+        return PhotoSyncSummary(syncedCount: synced, ocrProcessedCount: ocrProcessed)
     }
 }
