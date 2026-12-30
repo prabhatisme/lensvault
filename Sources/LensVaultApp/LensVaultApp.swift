@@ -807,35 +807,133 @@ struct ThumbnailImageView: View {
     @StateObject private var box = ThumbnailBox()
 
     var body: some View {
-        ZStack {
-            RoundedRectangle(cornerRadius: 8)
-                .fill(Color.secondary.opacity(0.14))
-
-            if let image = box.image {
-                if contentMode == .fit {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFit()
+        RoundedRectangle(cornerRadius: 8)
+            .fill(Color.secondary.opacity(0.14))
+            .overlay {
+                if let image = box.image {
+                    if contentMode == .fit {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFit()
+                    } else {
+                        Image(nsImage: image)
+                            .resizable()
+                            .scaledToFill()
+                    }
                 } else {
-                    Image(nsImage: image)
-                        .resizable()
-                        .scaledToFill()
+                    Image(systemName: item.isVideo ? "video.fill" : "photo")
+                        .font(.title2)
+                        .foregroundStyle(.secondary)
                 }
-            } else {
-                Image(systemName: item.isVideo ? "video.fill" : "photo")
-                    .font(.title2)
-                    .foregroundStyle(.secondary)
+            }
+            .clipShape(RoundedRectangle(cornerRadius: 8))
+            .contentShape(RoundedRectangle(cornerRadius: 8))
+            .task(id: item.id) {
+                box.image = nil
+                let target = box
+                let expectedID = item.id
+                ThumbnailLoader.shared.loadThumbnail(for: item, maxPixelSize: maxPixelSize) { loaded in
+                    Task { @MainActor in
+                        if expectedID == item.id {
+                            target.image = loaded
+                        }
+                    }
+                }
+            }
+    }
+}
+
+@MainActor
+final class VideoPlayerBox: ObservableObject {
+    @Published var player: AVPlayer?
+    @Published var isLoading: Bool = true
+    @Published var unavailableReason: String?
+
+    func load(for item: MediaItem) {
+        stop()
+        isLoading = true
+        unavailableReason = nil
+
+        if let path = item.filePath {
+            let avPlayer = AVPlayer(url: URL(fileURLWithPath: path))
+            self.player = avPlayer
+            self.isLoading = false
+            avPlayer.play()
+            return
+        }
+
+        guard item.sourceType == .photokit, let phID = item.phAssetLocalIdentifier else {
+            isLoading = false
+            unavailableReason = "Local video file is unavailable."
+            return
+        }
+
+        let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [phID], options: nil)
+        guard let asset = fetched.firstObject else {
+            isLoading = false
+            unavailableReason = "Apple Photos video asset could not be found."
+            return
+        }
+
+        let options = PHVideoRequestOptions()
+        options.isNetworkAccessAllowed = false
+        options.deliveryMode = .automatic
+
+        PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { [weak self] playerItem, _ in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.isLoading = false
+                if let playerItem {
+                    let avPlayer = AVPlayer(playerItem: playerItem)
+                    self.player = avPlayer
+                    avPlayer.play()
+                } else {
+                    self.unavailableReason = "Video is in iCloud only (local-only policy). Download in Photos to play offline."
+                }
             }
         }
-        .clipped()
-        .cornerRadius(8)
-        .onAppear {
-            let target = box
-            ThumbnailLoader.shared.loadThumbnail(for: item, maxPixelSize: maxPixelSize) { loaded in
-                Task { @MainActor in
-                    target.image = loaded
+    }
+
+    func stop() {
+        player?.pause()
+        player = nil
+    }
+}
+
+struct VideoPreviewPlayerView: View {
+    let item: MediaItem
+    @StateObject private var box = VideoPlayerBox()
+
+    var body: some View {
+        ZStack {
+            if let player = box.player {
+                VideoPlayer(player: player)
+                    .clipShape(RoundedRectangle(cornerRadius: 8))
+            } else {
+                ThumbnailImageView(item: item, maxPixelSize: 1024, contentMode: .fit)
+                if box.isLoading {
+                    ProgressView("Loading local video...")
+                        .padding(12)
+                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                } else if let reason = box.unavailableReason {
+                    VStack(spacing: 6) {
+                        Image(systemName: "icloud.slash")
+                            .font(.title2)
+                        Text(reason)
+                            .font(.caption)
+                            .multilineTextAlignment(.center)
+                    }
+                    .padding(12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    .padding()
                 }
             }
+        }
+        .task(id: item.id) {
+            box.load(for: item)
+        }
+        .onDisappear {
+            box.stop()
         }
     }
 }
@@ -850,7 +948,18 @@ struct MediaGridCard: View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
                 ThumbnailImageView(item: item, maxPixelSize: 320, contentMode: .fill)
+                    .frame(maxWidth: .infinity)
                     .frame(height: 130)
+
+                if item.isVideo {
+                    Image(systemName: "play.fill")
+                        .font(.caption2)
+                        .foregroundStyle(.white)
+                        .padding(6)
+                        .background(.black.opacity(0.65), in: Circle())
+                        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .bottomLeading)
+                        .padding(6)
+                }
 
                 HStack(spacing: 4) {
                     if item.hasLocation {
@@ -874,6 +983,8 @@ struct MediaGridCard: View {
                 }
                 .padding(6)
             }
+            .frame(height: 130)
+            .clipped()
 
             Text(item.filename)
                 .font(.caption)
@@ -1137,10 +1248,9 @@ struct PreviewSheetView: View {
                 Button("Close") { dismiss() }
             }
 
-            if item.isVideo, let path = item.filePath {
-                VideoPlayer(player: AVPlayer(url: URL(fileURLWithPath: path)))
+            if item.isVideo {
+                VideoPreviewPlayerView(item: item)
                     .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 360)
-                    .cornerRadius(8)
             } else {
                 ThumbnailImageView(item: item, maxPixelSize: 1024, contentMode: .fit)
                     .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 360)
