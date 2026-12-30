@@ -848,11 +848,16 @@ final class VideoPlayerBox: ObservableObject {
     @Published var player: AVPlayer?
     @Published var isLoading: Bool = true
     @Published var unavailableReason: String?
+    @Published var canStreamFromICloud: Bool = false
+    @Published var downloadProgress: Double?
+    private var activeRequestID: PHImageRequestID = PHInvalidImageRequestID
 
-    func load(for item: MediaItem) {
+    func load(for item: MediaItem, allowNetworkAccess: Bool = false) {
         stop()
         isLoading = true
         unavailableReason = nil
+        canStreamFromICloud = false
+        downloadProgress = allowNetworkAccess ? 0.0 : nil
 
         if let path = item.filePath {
             let avPlayer = AVPlayer(url: URL(fileURLWithPath: path))
@@ -876,25 +881,42 @@ final class VideoPlayerBox: ObservableObject {
         }
 
         let options = PHVideoRequestOptions()
-        options.isNetworkAccessAllowed = false
+        options.isNetworkAccessAllowed = allowNetworkAccess
         options.deliveryMode = .automatic
+        if allowNetworkAccess {
+            options.progressHandler = { [weak self] progress, _, _, _ in
+                DispatchQueue.main.async {
+                    self?.downloadProgress = progress
+                }
+            }
+        }
 
-        PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { [weak self] playerItem, _ in
+        activeRequestID = PHImageManager.default().requestPlayerItem(forVideo: asset, options: options) { [weak self] playerItem, _ in
             DispatchQueue.main.async {
                 guard let self else { return }
+                self.activeRequestID = PHInvalidImageRequestID
                 self.isLoading = false
+                self.downloadProgress = nil
                 if let playerItem {
                     let avPlayer = AVPlayer(playerItem: playerItem)
                     self.player = avPlayer
                     avPlayer.play()
+                } else if !allowNetworkAccess {
+                    self.canStreamFromICloud = true
+                    self.unavailableReason = "Video is stored in iCloud (Optimize Mac Storage). Background indexing stays local-only."
                 } else {
-                    self.unavailableReason = "Video is in iCloud only (local-only policy). Download in Photos to play offline."
+                    self.canStreamFromICloud = true
+                    self.unavailableReason = "Could not stream video from iCloud. Check your internet connection or Photos app."
                 }
             }
         }
     }
 
     func stop() {
+        if activeRequestID != PHInvalidImageRequestID {
+            PHImageManager.default().cancelImageRequest(activeRequestID)
+            activeRequestID = PHInvalidImageRequestID
+        }
         player?.pause()
         player = nil
     }
@@ -912,25 +934,41 @@ struct VideoPreviewPlayerView: View {
             } else {
                 ThumbnailImageView(item: item, maxPixelSize: 1024, contentMode: .fit)
                 if box.isLoading {
-                    ProgressView("Loading local video...")
-                        .padding(12)
-                        .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
+                    VStack(spacing: 8) {
+                        if let progress = box.downloadProgress {
+                            ProgressView(value: progress)
+                                .frame(width: 180)
+                            Text("Streaming from iCloud... \(Int((progress * 100).rounded()))%")
+                                .font(.caption)
+                        } else {
+                            ProgressView("Loading local video...")
+                        }
+                    }
+                    .padding(12)
+                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
                 } else if let reason = box.unavailableReason {
-                    VStack(spacing: 6) {
-                        Image(systemName: "icloud.slash")
+                    VStack(spacing: 8) {
+                        Image(systemName: "icloud.and.arrow.down")
                             .font(.title2)
                         Text(reason)
                             .font(.caption)
                             .multilineTextAlignment(.center)
+                        if box.canStreamFromICloud {
+                            Button("Play from iCloud") {
+                                box.load(for: item, allowNetworkAccess: true)
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
                     }
-                    .padding(12)
+                    .padding(14)
                     .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 10))
                     .padding()
                 }
             }
         }
         .task(id: item.id) {
-            box.load(for: item)
+            box.load(for: item, allowNetworkAccess: false)
         }
         .onDisappear {
             box.stop()
@@ -1316,7 +1354,8 @@ struct PreviewSheetView: View {
             }
         }
         .padding()
-        .frame(width: 700, height: 640)
+        .frame(width: 700, alignment: .topLeading)
+        .frame(minHeight: 440, maxHeight: 680, alignment: .topLeading)
     }
 }
 
