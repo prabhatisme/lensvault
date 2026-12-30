@@ -69,6 +69,20 @@ final class ThumbnailLoader {
         }
     }
 
+    static func loadCGImageSync(for item: MediaItem, maxPixelSize: Int = 4096) -> CGImage? {
+        switch item.sourceType {
+        case .filesystem:
+            guard let path = item.filePath else { return nil }
+            let url = URL(fileURLWithPath: path)
+            guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
+            return CGImageSourceCreateImageAtIndex(source, 0, nil)
+        case .photokit:
+            guard let nsImage = loadImageSync(for: item, maxPixelSize: maxPixelSize) else { return nil }
+            var rect = NSRect(origin: .zero, size: nsImage.size)
+            return nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        }
+    }
+
     private static func makeLocalThumbnail(url: URL, maxPixelSize: Int) -> NSImage? {
         guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
         let options: [CFString: Any] = [
@@ -126,6 +140,12 @@ final class LensVaultViewModel: ObservableObject {
     @Published var isHiddenUnlocked: Bool = false
     @Published var previewItem: MediaItem?
     @Published var duplicateGroups: [DuplicateGroup] = []
+    @Published var nearDuplicateGroups: [NearDuplicateGroup] = []
+    @Published var duplicateItemsByID: [String: MediaItem] = [:]
+    @Published var duplicateThreshold: Double = 0.35
+    @Published var showBatchConvertSheet: Bool = false
+    @Published var batchConvertFormat: SupportedExportFormat = .avif
+    @Published var batchConvertQuality: Double = 0.85
     @Published var watchedFolders: [String] = []
     @Published var isIndexing: Bool = false
     @Published var httpMCPEnabled: Bool = false {
@@ -240,7 +260,7 @@ final class LensVaultViewModel: ObservableObject {
     func syncApplePhotos() {
         guard let store else { return }
         isIndexing = true
-        statusMessage = "Syncing Apple Photos + running local Vision OCR..."
+        statusMessage = "Syncing Apple Photos + Vision OCR & visual feature prints..."
 
         Task {
             let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
@@ -261,7 +281,7 @@ final class LensVaultViewModel: ObservableObject {
                     )
                 }.value
                 isIndexing = false
-                statusMessage = "Synced \(summary.syncedCount) Apple Photos (\(summary.ocrProcessedCount) OCR-indexed locally)."
+                statusMessage = "Synced \(summary.syncedCount) Apple Photos (\(summary.ocrProcessedCount) OCR/Vision-indexed locally)."
                 reloadItems()
             } catch {
                 isIndexing = false
@@ -317,23 +337,82 @@ final class LensVaultViewModel: ObservableObject {
     }
 
     func convertItem(_ item: MediaItem, to format: SupportedExportFormat) {
-        guard let path = item.filePath else {
-            statusMessage = "Conversion is only available for local filesystem items."
+        guard !item.isVideo else {
+            statusMessage = "Image conversion is only available for photos and screenshots."
             return
         }
-        let sourceURL = URL(fileURLWithPath: path)
         let savePanel = NSSavePanel()
         savePanel.allowedContentTypes = [format.utType]
-        let baseName = sourceURL.deletingPathExtension().lastPathComponent
+        let baseName = URL(fileURLWithPath: item.filename).deletingPathExtension().lastPathComponent
         savePanel.nameFieldStringValue = "\(baseName).\(format.fileExtension)"
         guard savePanel.runModal() == .OK, let destURL = savePanel.url else { return }
 
         do {
-            try ImageConverter.convert(sourceURL: sourceURL, destinationURL: destURL, format: format)
+            if let path = item.filePath {
+                try ImageConverter.convert(sourceURL: URL(fileURLWithPath: path), destinationURL: destURL, format: format)
+            } else if let cgImage = ThumbnailLoader.loadCGImageSync(for: item) {
+                try ImageConverter.convert(cgImage: cgImage, destinationURL: destURL, format: format)
+            } else {
+                statusMessage = "Could not load local image data for \(item.filename)."
+                return
+            }
             statusMessage = "Converted \(item.filename) to \(destURL.lastPathComponent)."
         } catch {
             statusMessage = "Conversion failed: \(error.localizedDescription)"
         }
+    }
+
+    func batchConvertSelected(to format: SupportedExportFormat, quality: Double) {
+        let targets = items.filter { selectedItemIDs.contains($0.id) && !$0.isVideo }
+        guard !targets.isEmpty else {
+            statusMessage = "Select one or more photos or screenshots to batch convert."
+            return
+        }
+
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.prompt = "Export \(format.displayName) Here"
+        guard panel.runModal() == .OK, let destDir = panel.url else { return }
+
+        var converted = 0
+        var failed = 0
+        for item in targets {
+            let baseName = URL(fileURLWithPath: item.filename).deletingPathExtension().lastPathComponent
+            let destURL = ImageConverter.uniqueDestinationURL(
+                in: destDir,
+                baseName: baseName,
+                extension: format.fileExtension
+            )
+            do {
+                if let path = item.filePath {
+                    try ImageConverter.convert(
+                        sourceURL: URL(fileURLWithPath: path),
+                        destinationURL: destURL,
+                        format: format,
+                        quality: quality
+                    )
+                    converted += 1
+                } else if let cgImage = ThumbnailLoader.loadCGImageSync(for: item) {
+                    try ImageConverter.convert(
+                        cgImage: cgImage,
+                        destinationURL: destURL,
+                        format: format,
+                        quality: quality
+                    )
+                    converted += 1
+                } else {
+                    failed += 1
+                }
+            } catch {
+                failed += 1
+            }
+        }
+
+        showBatchConvertSheet = false
+        statusMessage = "Batch converted \(converted) image(s) to \(format.displayName) (\(failed) failed) in \(destDir.lastPathComponent)."
     }
 
     func exportSelectedToPDF() {
@@ -365,6 +444,25 @@ final class LensVaultViewModel: ObservableObject {
         NSWorkspace.shared.activateFileViewerSelecting([URL(fileURLWithPath: path)])
     }
 
+    func rescanDuplicates() {
+        guard let store else { return }
+        do {
+            duplicateGroups = try store.findDuplicateGroups()
+            nearDuplicateGroups = try store.findNearDuplicateGroups(maxDistance: Float(duplicateThreshold))
+            var lookup: [String: MediaItem] = [:]
+            let allIDs = Set(duplicateGroups.flatMap(\.itemIDs) + nearDuplicateGroups.flatMap(\.itemIDs))
+            for id in allIDs {
+                if let item = try store.fetchItem(id: id) {
+                    lookup[id] = item
+                }
+            }
+            duplicateItemsByID = lookup
+            statusMessage = "Found \(nearDuplicateGroups.count) visual near-duplicate group(s) and \(duplicateGroups.count) exact duplicate group(s)."
+        } catch {
+            statusMessage = "Duplicate scan error: \(error.localizedDescription)"
+        }
+    }
+
     private func startWatchingFolders() {
         guard !watchedFolders.isEmpty else { return }
         if fsWatcher == nil {
@@ -391,9 +489,10 @@ final class LensVaultViewModel: ObservableObject {
             }
 
             if selectedFilter == .duplicates {
-                duplicateGroups = try store.findDuplicateGroups()
+                rescanDuplicates()
             } else {
                 duplicateGroups = []
+                nearDuplicateGroups = []
             }
 
             let baseItems: [MediaItem]
@@ -416,7 +515,7 @@ final class LensVaultViewModel: ObservableObject {
             case .favorites:
                 items = baseItems.filter(\.isFavorite)
             case .duplicates:
-                let dupIDs = Set(duplicateGroups.flatMap(\.itemIDs))
+                let dupIDs = Set(duplicateGroups.flatMap(\.itemIDs) + nearDuplicateGroups.flatMap(\.itemIDs))
                 items = baseItems.filter { dupIDs.contains($0.id) }
             case .watchedFolders:
                 items = baseItems.filter { $0.sourceType == .filesystem }
@@ -708,6 +807,150 @@ struct MediaGridCard: View {
     }
 }
 
+struct BatchConvertSheetView: View {
+    @ObservedObject var viewModel: LensVaultViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 16) {
+            Text("Batch Convert Selected Images")
+                .font(.headline)
+
+            Text("\(viewModel.selectedItemIDs.count) item(s) selected (supports local folders and local Apple Photos).")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+
+            Picker("Target Format", selection: $viewModel.batchConvertFormat) {
+                ForEach(SupportedExportFormat.allCases) { format in
+                    let label = format.isAvailableOnSystem ? format.displayName : "\(format.displayName) (needs cwebp)"
+                    Text(label).tag(format)
+                }
+            }
+            .pickerStyle(.segmented)
+
+            HStack {
+                Text("Quality: \(Int((viewModel.batchConvertQuality * 100).rounded()))%")
+                    .font(.caption)
+                Slider(value: $viewModel.batchConvertQuality, in: 0.3...1.0, step: 0.05)
+            }
+
+            HStack {
+                Spacer()
+                Button("Cancel") {
+                    viewModel.showBatchConvertSheet = false
+                }
+                Button("Choose Folder & Convert") {
+                    viewModel.batchConvertSelected(
+                        to: viewModel.batchConvertFormat,
+                        quality: viewModel.batchConvertQuality
+                    )
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(!viewModel.batchConvertFormat.isAvailableOnSystem)
+            }
+        }
+        .padding()
+        .frame(width: 480)
+    }
+}
+
+struct DuplicatesWorkspaceView: View {
+    @ObservedObject var viewModel: LensVaultViewModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Visual Similarity Threshold: \(String(format: "%.2f", viewModel.duplicateThreshold))")
+                    .font(.caption)
+                Slider(value: $viewModel.duplicateThreshold, in: 0.15...0.55, step: 0.05)
+                    .frame(width: 180)
+                Button("Rescan") {
+                    viewModel.rescanDuplicates()
+                }
+                Spacer()
+                Text("\(viewModel.nearDuplicateGroups.count) visual • \(viewModel.duplicateGroups.count) exact")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+
+            if viewModel.nearDuplicateGroups.isEmpty && viewModel.duplicateGroups.isEmpty {
+                ContentUnavailableView(
+                    "No Exact or Visual Duplicates Found",
+                    systemImage: "sparkles.rectangle.stack",
+                    description: Text("Sync Apple Photos or index watched folders to generate Vision feature prints and compare across sources.")
+                )
+            } else {
+                ScrollView {
+                    VStack(alignment: .leading, spacing: 16) {
+                        if !viewModel.nearDuplicateGroups.isEmpty {
+                            Text("Visual Near-Duplicates (Apple Photos + Folders)")
+                                .font(.headline)
+                            ForEach(viewModel.nearDuplicateGroups) { group in
+                                VStack(alignment: .leading, spacing: 8) {
+                                    HStack {
+                                        Text("\(group.itemIDs.count) similar images • distance ≤ \(String(format: "%.2f", group.maxDistance))")
+                                            .font(.subheadline)
+                                            .fontWeight(.semibold)
+                                        if group.spansSources {
+                                            Text("Apple Photos + Folder")
+                                                .font(.caption2)
+                                                .padding(.horizontal, 8)
+                                                .padding(.vertical, 2)
+                                                .background(Color.accentColor.opacity(0.2), in: Capsule())
+                                        }
+                                        Spacer()
+                                    }
+                                    ScrollView(.horizontal, showsIndicators: false) {
+                                        HStack(spacing: 10) {
+                                            ForEach(group.itemIDs, id: \.self) { id in
+                                                if let item = viewModel.duplicateItemsByID[id] {
+                                                    MediaGridCard(
+                                                        item: item,
+                                                        isSelected: viewModel.selectedItemIDs.contains(item.id),
+                                                        onTap: {
+                                                            let isCmd = NSEvent.modifierFlags.contains(.command)
+                                                            viewModel.toggleSelection(for: item, multiSelect: isCmd)
+                                                        },
+                                                        onDoubleTap: {
+                                                            viewModel.previewItem = item
+                                                        }
+                                                    )
+                                                    .frame(width: 170)
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                .padding(10)
+                                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                            }
+                        }
+
+                        if !viewModel.duplicateGroups.isEmpty {
+                            Text("Exact Byte Duplicates (SHA-256)")
+                                .font(.headline)
+                            ForEach(viewModel.duplicateGroups) { group in
+                                VStack(alignment: .leading, spacing: 6) {
+                                    Text("\(group.itemIDs.count) identical files • \(ByteCountFormatter.string(fromByteCount: group.fileSize, countStyle: .file))")
+                                        .font(.subheadline)
+                                        .fontWeight(.semibold)
+                                    ForEach(group.filePaths, id: \.self) { path in
+                                        Text(path)
+                                            .font(.system(.caption, design: .monospaced))
+                                            .foregroundStyle(.secondary)
+                                    }
+                                }
+                                .padding(10)
+                                .background(Color.secondary.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
+                            }
+                        }
+                    }
+                    .padding(.vertical, 4)
+                }
+            }
+        }
+    }
+}
+
 struct PreviewSheetView: View {
     let item: MediaItem
     let onCopyImage: () -> Void
@@ -860,6 +1103,11 @@ struct ContentView: View {
                     }
                     .disabled(viewModel.isIndexing)
 
+                    Button("Batch Convert") {
+                        viewModel.showBatchConvertSheet = true
+                    }
+                    .disabled(viewModel.selectedItemIDs.isEmpty)
+
                     Button("Searchable PDF") {
                         viewModel.exportSelectedToPDF()
                     }
@@ -887,6 +1135,8 @@ struct ContentView: View {
                         .buttonStyle(.borderedProminent)
                     }
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if viewModel.selectedFilter == .duplicates {
+                    DuplicatesWorkspaceView(viewModel: viewModel)
                 } else if viewModel.items.isEmpty {
                     ContentUnavailableView(
                         viewModel.selectedFilter == .hidden ? "No Hidden Items" : "No Indexed Media Yet",
@@ -953,13 +1203,16 @@ struct ContentView: View {
             }
             .padding()
         }
-        .frame(minWidth: 960, minHeight: 620)
+        .frame(minWidth: 1020, minHeight: 640)
         .sheet(item: $viewModel.previewItem) { item in
             PreviewSheetView(
                 item: item,
                 onCopyImage: { _ = viewModel.copyImageToPasteboard(item) },
                 onCopyOCR: { _ = viewModel.copyOCRTextToPasteboard(item) }
             )
+        }
+        .sheet(isPresented: $viewModel.showBatchConvertSheet) {
+            BatchConvertSheetView(viewModel: viewModel)
         }
     }
 
@@ -976,14 +1229,18 @@ struct ContentView: View {
         } else {
             Button("Hide Item (Touch ID Album)") { viewModel.setItemHidden(item, hidden: true) }
         }
-        if item.filePath != nil {
+        if !item.isVideo {
             Divider()
-            Button("Reveal in Finder") { viewModel.revealInFinder(item) }
-            if !item.isVideo {
-                Button("Convert to PNG...") { viewModel.convertItem(item, to: .png) }
-                Button("Convert to JPEG...") { viewModel.convertItem(item, to: .jpeg) }
-                Button("Convert to HEIC...") { viewModel.convertItem(item, to: .heic) }
+            Menu("Convert To...") {
+                ForEach(SupportedExportFormat.allCases.filter(\.isAvailableOnSystem)) { format in
+                    Button(format.displayName) {
+                        viewModel.convertItem(item, to: format)
+                    }
+                }
             }
+        }
+        if item.filePath != nil {
+            Button("Reveal in Finder") { viewModel.revealInFinder(item) }
         }
     }
 }

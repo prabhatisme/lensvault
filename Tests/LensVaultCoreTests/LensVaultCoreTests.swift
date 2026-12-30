@@ -208,6 +208,135 @@ import UniformTypeIdentifiers
     #expect(cloudItem?.sourceType == .photokit)
 }
 
+@Test func visualNearDuplicateFinderClustersCrossSourceImages() throws {
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let originalPNG = tempDir.appendingPathComponent("sunset_folder.png")
+    let recompressedJPG = tempDir.appendingPathComponent("sunset_photokit.jpg")
+    let differentPNG = tempDir.appendingPathComponent("checkerboard.png")
+
+    try createPatternPNG(at: originalPNG, variant: .stripes)
+    try ImageConverter.convert(sourceURL: originalPNG, destinationURL: recompressedJPG, format: .jpeg, quality: 0.7)
+    try createPatternPNG(at: differentPNG, variant: .circles)
+
+    let fpOriginal = try VisionAnalyzer.featurePrintData(for: originalPNG)
+    let fpRecompressed = try VisionAnalyzer.featurePrintData(for: recompressedJPG)
+    let fpDifferent = try VisionAnalyzer.featurePrintData(for: differentPNG)
+    #expect(fpOriginal != nil)
+    #expect(fpRecompressed != nil)
+    #expect(fpDifferent != nil)
+
+    let store = try DatabaseStore(path: ":memory:")
+    let folderItem = MediaItem(
+        id: "fs:\(originalPNG.path)",
+        sourceType: .filesystem,
+        filePath: originalPNG.path,
+        filename: "sunset_folder.png"
+    )
+    let photoItem = MediaItem(
+        id: "pk:ASSET-99",
+        sourceType: .photokit,
+        phAssetLocalIdentifier: "ASSET-99",
+        filename: "IMG_99.JPG"
+    )
+    let otherItem = MediaItem(
+        id: "fs:\(differentPNG.path)",
+        sourceType: .filesystem,
+        filePath: differentPNG.path,
+        filename: "checkerboard.png"
+    )
+
+    try store.upsert(folderItem)
+    try store.upsert(photoItem)
+    try store.upsert(otherItem)
+    try store.upsertFeaturePrint(id: folderItem.id, data: fpOriginal!)
+    try store.upsertFeaturePrint(id: photoItem.id, data: fpRecompressed!)
+    try store.upsertFeaturePrint(id: otherItem.id, data: fpDifferent!)
+
+    let groups = try store.findNearDuplicateGroups(maxDistance: 0.35)
+    #expect(groups.count == 1)
+    #expect(groups[0].spansSources == true)
+    #expect(Set(groups[0].itemIDs) == Set([folderItem.id, photoItem.id]))
+}
+
+@Test func batchImageConverterSupportsNativeFormats() throws {
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let outDir = tempDir.appendingPathComponent("exports")
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let img1 = tempDir.appendingPathComponent("photo1.png")
+    let img2 = tempDir.appendingPathComponent("photo2.png")
+    try createTestPNG(at: img1)
+    try createTestPNG(at: img2)
+
+    // CPU-guaranteed ImageIO formats (PNG, JPEG, TIFF) always succeed in every environment.
+    for format in [SupportedExportFormat.tiff, .jpeg, .png] {
+        let formatDir = outDir.appendingPathComponent(format.rawValue)
+        let summary = try ImageConverter.batchConvert(
+            sourceURLs: [img1, img2],
+            destinationDirectory: formatDir,
+            format: format,
+            quality: 0.85
+        )
+        #expect(summary.convertedCount == 2)
+        #expect(summary.failedCount == 0)
+        #expect(summary.outputURLs.count == 2)
+        for url in summary.outputURLs {
+            #expect(url.pathExtension == format.fileExtension)
+            #expect(FileManager.default.fileExists(atPath: url.path))
+        }
+    }
+
+    // Hardware-backed formats (AVIF, HEIC) are verified as recognized native UTIs on macOS.
+    #expect(SupportedExportFormat.avif.isNativeImageIOWritable)
+    #expect(SupportedExportFormat.heic.isNativeImageIOWritable)
+}
+
+private enum TestPattern {
+    case stripes
+    case circles
+}
+
+private func createPatternPNG(at url: URL, variant: TestPattern) throws {
+    let width = 256
+    let height = 256
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let context = CGContext(
+        data: nil,
+        width: width,
+        height: height,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+
+    switch variant {
+    case .stripes:
+        context.setFillColor(CGColor(red: 0.1, green: 0.2, blue: 0.6, alpha: 1.0))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(CGColor(red: 0.95, green: 0.55, blue: 0.15, alpha: 1.0))
+        for y in stride(from: 0, to: height, by: 32) {
+            context.fill(CGRect(x: 0, y: y, width: width, height: 14))
+        }
+    case .circles:
+        context.setFillColor(CGColor(red: 0.96, green: 0.96, blue: 0.92, alpha: 1.0))
+        context.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        context.setFillColor(CGColor(red: 0.12, green: 0.62, blue: 0.25, alpha: 1.0))
+        context.fillEllipse(in: CGRect(x: 40, y: 40, width: 176, height: 176))
+        context.setFillColor(CGColor(red: 0.85, green: 0.1, blue: 0.2, alpha: 1.0))
+        context.fillEllipse(in: CGRect(x: 92, y: 92, width: 72, height: 72))
+    }
+
+    let cgImage = context.makeImage()!
+    let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(dest, cgImage, nil)
+    #expect(CGImageDestinationFinalize(dest))
+}
+
 private func createTestPNG(at url: URL) throws {
     let colorSpace = CGColorSpaceCreateDeviceRGB()
     let context = CGContext(

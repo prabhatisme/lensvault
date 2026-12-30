@@ -86,10 +86,12 @@ public final class MediaIndexer {
 
                 var ocrText = ""
                 var hasFaces = false
+                var featurePrintData: Data?
                 if isImage && enableVision {
                     if let analysis = try? VisionAnalyzer.analyzeImage(at: fileURL) {
                         ocrText = analysis.ocrText
                         hasFaces = analysis.hasFaces
+                        featurePrintData = analysis.featurePrintData
                     }
                 }
 
@@ -120,6 +122,9 @@ public final class MediaIndexer {
                     modifiedAt: modifiedAt
                 )
                 try store.upsert(item)
+                if let featurePrintData {
+                    try? store.upsertFeaturePrint(id: itemID, data: featurePrintData)
+                }
                 indexed += 1
             } catch {
                 errors += 1
@@ -148,13 +153,18 @@ public final class MediaIndexer {
 
             var ocrText = existing?.ocrText ?? ""
             var hasFaces = existing?.hasFaces ?? false
+            var featurePrintData: Data?
+            let alreadyHasFeaturePrint = (try? store.hasFeaturePrint(id: itemID)) ?? false
 
-            if enableVision && !asset.isVideo && ocrText.isEmpty {
+            if enableVision && !asset.isVideo && (ocrText.isEmpty || !alreadyHasFeaturePrint) {
                 if let cgImage = provider.loadLocalCGImage(localIdentifier: asset.localIdentifier, maxDimension: 1024),
                    let analysis = try? VisionAnalyzer.analyzeCGImage(cgImage) {
-                    ocrText = analysis.ocrText
-                    hasFaces = analysis.hasFaces
-                    ocrProcessed += 1
+                    if ocrText.isEmpty {
+                        ocrText = analysis.ocrText
+                        hasFaces = analysis.hasFaces
+                        ocrProcessed += 1
+                    }
+                    featurePrintData = analysis.featurePrintData
                 }
             }
 
@@ -178,6 +188,9 @@ public final class MediaIndexer {
                 modifiedAt: asset.modifiedAt
             )
             try store.upsert(item)
+            if let featurePrintData {
+                try? store.upsertFeaturePrint(id: itemID, data: featurePrintData)
+            }
             synced += 1
         }
         return PhotoSyncSummary(syncedCount: synced, ocrProcessedCount: ocrProcessed)

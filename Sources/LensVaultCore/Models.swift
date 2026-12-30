@@ -79,17 +79,49 @@ public struct SearchResult: Identifiable, Codable, Equatable, Sendable {
     }
 }
 
-public struct DuplicateGroup: Codable, Equatable, Sendable {
+public struct DuplicateGroup: Identifiable, Codable, Equatable, Sendable {
     public let sha256: String
     public let fileSize: Int64
     public let itemIDs: [String]
     public let filePaths: [String]
+
+    public var id: String { sha256 }
 
     public init(sha256: String, fileSize: Int64, itemIDs: [String], filePaths: [String]) {
         self.sha256 = sha256
         self.fileSize = fileSize
         self.itemIDs = itemIDs
         self.filePaths = filePaths
+    }
+}
+
+public struct NearDuplicateGroup: Identifiable, Codable, Equatable, Sendable {
+    public let id: String
+    public let itemIDs: [String]
+    public let filenames: [String]
+    public let maxDistance: Float
+    public let spansSources: Bool
+
+    public init(id: String, itemIDs: [String], filenames: [String], maxDistance: Float, spansSources: Bool) {
+        self.id = id
+        self.itemIDs = itemIDs
+        self.filenames = filenames
+        self.maxDistance = maxDistance
+        self.spansSources = spansSources
+    }
+}
+
+public struct BatchConversionSummary: Equatable, Sendable {
+    public let convertedCount: Int
+    public let skippedCount: Int
+    public let failedCount: Int
+    public let outputURLs: [URL]
+
+    public init(convertedCount: Int, skippedCount: Int, failedCount: Int, outputURLs: [URL]) {
+        self.convertedCount = convertedCount
+        self.skippedCount = skippedCount
+        self.failedCount = failedCount
+        self.outputURLs = outputURLs
     }
 }
 

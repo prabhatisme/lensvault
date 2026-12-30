@@ -73,8 +73,9 @@ public final class DatabaseStore {
         );
         """)
 
-        // Safe in-place migration for databases created before `is_hidden` existed.
+        // Safe in-place migrations for databases created before newer columns existed.
         _ = try? execute("ALTER TABLE media_items ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0;")
+        _ = try? execute("ALTER TABLE media_items ADD COLUMN feature_print BLOB;")
 
         try execute("CREATE INDEX IF NOT EXISTS idx_media_sha256 ON media_items(sha256);")
         try execute("CREATE INDEX IF NOT EXISTS idx_media_created_at ON media_items(created_at DESC);")
@@ -173,6 +174,65 @@ public final class DatabaseStore {
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.executeFailed(lastErrorMessage())
         }
+    }
+
+    public func upsertFeaturePrint(id: String, data: Data) throws {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "UPDATE media_items SET feature_print = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(lastErrorMessage())
+        }
+        _ = data.withUnsafeBytes { rawBuffer in
+            sqlite3_bind_blob(stmt, 1, rawBuffer.baseAddress, Int32(data.count), SQLITE_TRANSIENT)
+        }
+        bindText(stmt, 2, id)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw DatabaseError.executeFailed(lastErrorMessage())
+        }
+    }
+
+    public func hasFeaturePrint(id: String) throws -> Bool {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "SELECT feature_print IS NOT NULL FROM media_items WHERE id = ? LIMIT 1;", -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(lastErrorMessage())
+        }
+        bindText(stmt, 1, id)
+        if sqlite3_step(stmt) == SQLITE_ROW {
+            return sqlite3_column_int(stmt, 0) != 0
+        }
+        return false
+    }
+
+    public func fetchFeaturePrints(includeHidden: Bool = false) throws -> [(item: MediaItem, featurePrintData: Data)] {
+        let hiddenFilter = includeHidden ? "" : "AND is_hidden = 0"
+        let sql = """
+        SELECT id, source_type, ph_asset_local_identifier, file_path, filename,
+               file_size, sha256, is_icloud_only, has_faces, is_favorite,
+               is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden, feature_print
+        FROM media_items
+        WHERE feature_print IS NOT NULL AND is_icloud_only = 0 \(hiddenFilter)
+        ORDER BY created_at DESC;
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(lastErrorMessage())
+        }
+        var results: [(MediaItem, Data)] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            guard let item = parseRow(stmt), let blob = sqlite3_column_blob(stmt, 17) else { continue }
+            let byteCount = Int(sqlite3_column_bytes(stmt, 17))
+            guard byteCount > 0 else { continue }
+            let data = Data(bytes: blob, count: byteCount)
+            results.append((item, data))
+        }
+        return results
+    }
+
+    public func findNearDuplicateGroups(maxDistance: Float = 0.35) throws -> [NearDuplicateGroup] {
+        let entries = try fetchFeaturePrints(includeHidden: false)
+        return DuplicateFinder.findNearDuplicates(items: entries, maxDistance: maxDistance)
     }
 
     public func fetchItem(id: String) throws -> MediaItem? {

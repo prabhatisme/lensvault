@@ -38,6 +38,11 @@ public final class MCPToolRouter {
             inputSchema: [:]
         ),
         MCPToolDefinition(
+            name: "find_near_duplicates",
+            description: "Return visual perceptual near-duplicate groups across Apple Photos and watched folders using Apple Vision feature prints.",
+            inputSchema: ["maxDistance": "number"]
+        ),
+        MCPToolDefinition(
             name: "list_recent_screenshots",
             description: "List the most recent screenshots indexed by LensVault.",
             inputSchema: ["limit": "integer"]
@@ -107,7 +112,7 @@ public final class MCPToolRouter {
                 guard let itemID = arguments["id"] as? String else {
                     return encodeError(id: id, code: -32602, message: "Missing required argument: id")
                 }
-                guard let item = try store.fetchItem(id: itemID) else {
+                guard let item = try store.fetchItem(id: itemID), !item.isHidden else {
                     return encodeToolText(id: id, payload: ["found": false])
                 }
                 return encodeToolText(id: id, payload: ["found": true, "item": serializeItem(item, score: nil)])
@@ -120,6 +125,20 @@ public final class MCPToolRouter {
                         "fileSize": group.fileSize,
                         "itemIDs": group.itemIDs,
                         "filePaths": group.filePaths
+                    ]
+                }
+                return encodeToolText(id: id, payload: ["groups": serialized])
+
+            case "find_near_duplicates":
+                let maxDist = Float((arguments["maxDistance"] as? Double) ?? 0.35)
+                let groups = try store.findNearDuplicateGroups(maxDistance: maxDist)
+                let serialized = groups.map { group -> [String: Any] in
+                    [
+                        "id": group.id,
+                        "itemIDs": group.itemIDs,
+                        "filenames": group.filenames,
+                        "maxDistance": Double(group.maxDistance),
+                        "spansSources": group.spansSources
                     ]
                 }
                 return encodeToolText(id: id, payload: ["groups": serialized])
