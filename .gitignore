@@ -1,0 +1,28 @@
+# macOS
+.DS_Store
+
+# SwiftPM & Xcode
+.build/
+.swiftpm/
+*.xcodeproj
+*.xcworkspace
+DerivedData/
+build/
+dist/
+*.app
+
+# Local databases & indexes
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.bin
+
+# Local AI model weights
+models/
+*.mlmodelc
+*.mlpackage
+*.onnx
+*.gguf
+*.ggml

@@ -1,0 +1,195 @@
+import CoreGraphics
+import Foundation
+import ImageIO
+import Testing
+import UniformTypeIdentifiers
+@testable import LensVaultCore
+
+@Test func sqliteWALAndFTS5Search() throws {
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    let dbPath = tempDir.appendingPathComponent("test.db").path
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let store = try DatabaseStore(path: dbPath)
+    #expect(try store.currentJournalMode().lowercased() == "wal")
+
+    let item = MediaItem(
+        id: "pk-1",
+        sourceType: .photokit,
+        phAssetLocalIdentifier: "ABC-123/L0/001",
+        filename: "IMG_2042.HEIC",
+        fileSize: 1024,
+        isScreenshot: true,
+        ocrText: "Invoice total 499 INR Gurugram",
+        transcriptText: "quarterly review notes"
+    )
+    try store.upsert(item)
+
+    let hits = try store.searchFTS(query: "Gurugram")
+    #expect(hits.first?.id == "pk-1")
+
+    let screenshots = try store.listRecentScreenshots(limit: 10)
+    #expect(screenshots.count == 1)
+    #expect(screenshots.first?.phAssetLocalIdentifier == "ABC-123/L0/001")
+}
+
+@Test func vectorIndexAccelerateAndRRFFusion() {
+    let index = VectorIndex(dimension: 4)
+    index.upsert(id: "sunset", vector: [1, 0, 0, 0])
+    index.upsert(id: "invoice", vector: [0, 1, 0, 0])
+    index.upsert(id: "mixed", vector: [0.8, 0.6, 0, 0])
+
+    let results = index.search(query: [1, 0, 0, 0], topK: 3)
+    #expect(results.first?.id == "sunset")
+    #expect(abs((results.first?.score ?? 0) - 1.0) < 0.01)
+
+    let fused = HybridRanker.fuse(ftsIDs: ["invoice", "mixed"], vectorIDs: ["sunset", "mixed"])
+    #expect(fused.first?.id == "mixed")
+    #expect(fused.first?.matchedByFTS == true)
+    #expect(fused.first?.matchedByVector == true)
+
+    let fallback = HybridRanker.fuse(ftsIDs: ["invoice"], vectorIDs: [])
+    #expect(fallback.first?.id == "invoice")
+    #expect(fallback.first?.matchedByVector == false)
+}
+
+@Test func duplicateFinderSkipsICloudOnly() throws {
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let fileA = tempDir.appendingPathComponent("a.png")
+    let fileB = tempDir.appendingPathComponent("b.png")
+    let payload = Data("identical-image-bytes".utf8)
+    try payload.write(to: fileA)
+    try payload.write(to: fileB)
+
+    let items = [
+        MediaItem(id: "1", sourceType: .filesystem, filePath: fileA.path, filename: "a.png", fileSize: Int64(payload.count)),
+        MediaItem(id: "2", sourceType: .filesystem, filePath: fileB.path, filename: "b.png", fileSize: Int64(payload.count)),
+        MediaItem(id: "3", sourceType: .photokit, phAssetLocalIdentifier: "ICLOUD-1", filename: "cloud.heic", fileSize: Int64(payload.count), isICloudOnly: true)
+    ]
+
+    let groups = try DuplicateFinder.findDuplicates(in: items)
+    #expect(groups.count == 1)
+    #expect(groups[0].itemIDs == ["1", "2"])
+}
+
+@Test func mcpRouterJSONRPC() throws {
+    let store = try DatabaseStore(path: ":memory:")
+    try store.upsert(
+        MediaItem(
+            id: "shot-1",
+            sourceType: .filesystem,
+            filePath: "/tmp/shot.png",
+            filename: "Screenshot 2026-12-30.png",
+            isScreenshot: true,
+            ocrText: "WiFi Password"
+        )
+    )
+    let router = MCPToolRouter(store: store)
+
+    let listResp = router.handleJSONLine(#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+    #expect(listResp.contains("search_media"))
+    #expect(listResp.contains("list_recent_screenshots"))
+
+    let callResp = router.handleJSONLine(
+        #"{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"search_media","arguments":{"query":"WiFi"}}}"#
+    )
+    #expect(callResp.contains("shot-1"))
+}
+
+@Test func mediaIndexerIndexesLocalFolderIncrementally() throws {
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let pngURL = tempDir.appendingPathComponent("Screenshot 2026-12-30.png")
+    try createTestPNG(at: pngURL)
+
+    let store = try DatabaseStore(path: ":memory:")
+    let indexer = MediaIndexer(store: store, enableVision: false)
+
+    let firstRun = indexer.indexFolder(at: tempDir)
+    #expect(firstRun.scannedCount == 1)
+    #expect(firstRun.indexedCount == 1)
+    #expect(firstRun.errorCount == 0)
+
+    let screenshots = try store.listRecentScreenshots(limit: 5)
+    #expect(screenshots.count == 1)
+    #expect(screenshots.first?.sha256?.isEmpty == false)
+
+    let secondRun = indexer.indexFolder(at: tempDir)
+    #expect(secondRun.indexedCount == 0)
+    #expect(secondRun.skippedCount == 1)
+}
+
+@Test func localHTTPMCPServerHandlesHealthAndPost() throws {
+    let store = try DatabaseStore(path: ":memory:")
+    let router = MCPToolRouter(store: store)
+    let server = LocalHTTPMCPServer(port: 48120, router: router)
+
+    let healthResp = server.handleHTTPRequest("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n")
+    #expect(healthResp.contains("200 OK"))
+    #expect(healthResp.contains("lensvault-mcp"))
+
+    let body = #"{"jsonrpc":"2.0","id":9,"method":"tools/list"}"#
+    let postReq = "POST /mcp HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+    let postResp = server.handleHTTPRequest(postReq)
+    #expect(postResp.contains("200 OK"))
+    #expect(postResp.contains("find_duplicates"))
+}
+
+@Test func imageConverterAndPDFExporter() throws {
+    let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: tempDir) }
+
+    let pngURL = tempDir.appendingPathComponent("input.png")
+    let jpgURL = tempDir.appendingPathComponent("output.jpg")
+    let pdfURL = tempDir.appendingPathComponent("combined.pdf")
+    try createTestPNG(at: pngURL)
+
+    try ImageConverter.convert(sourceURL: pngURL, destinationURL: jpgURL, format: .jpeg)
+    #expect(FileManager.default.fileExists(atPath: jpgURL.path))
+
+    try PDFExporter.combineImages([pngURL, jpgURL], to: pdfURL)
+    let pdfData = try Data(contentsOf: pdfURL)
+    #expect(pdfData.starts(with: Data("%PDF".utf8)))
+}
+
+@Test func mediaIndexerSyncsMockPhotoLibrary() async throws {
+    let store = try DatabaseStore(path: ":memory:")
+    let indexer = MediaIndexer(store: store, enableVision: false)
+    let mock = MockPhotoLibraryProvider(assets: [
+        PhotoAssetDescriptor(localIdentifier: "LOCAL-1", filename: "IMG_0001.HEIC", isFavorite: true, isICloudOnly: false),
+        PhotoAssetDescriptor(localIdentifier: "CLOUD-2", filename: "IMG_0002.HEIC", isICloudOnly: true)
+    ])
+
+    let synced = try await indexer.syncPhotoLibrary(provider: mock, allowNetworkAccess: false)
+    #expect(synced == 2)
+
+    let cloudItem = try store.fetchItem(id: "pk:CLOUD-2")
+    #expect(cloudItem?.isICloudOnly == true)
+    #expect(cloudItem?.sourceType == .photokit)
+}
+
+private func createTestPNG(at url: URL) throws {
+    let colorSpace = CGColorSpaceCreateDeviceRGB()
+    let context = CGContext(
+        data: nil,
+        width: 32,
+        height: 32,
+        bitsPerComponent: 8,
+        bytesPerRow: 0,
+        space: colorSpace,
+        bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
+    )!
+    context.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1.0))
+    context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+    let cgImage = context.makeImage()!
+
+    let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)!
+    CGImageDestinationAddImage(dest, cgImage, nil)
+    #expect(CGImageDestinationFinalize(dest))
+}
