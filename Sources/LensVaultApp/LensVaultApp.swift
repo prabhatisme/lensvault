@@ -1,4 +1,5 @@
 import AppKit
+import AVKit
 import Carbon
 import ImageIO
 import LensVaultCore
@@ -102,25 +103,38 @@ final class ThumbnailLoader {
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
         guard let asset = fetched.firstObject else { return nil }
 
-        let options = PHImageRequestOptions()
-        options.isSynchronous = true
-        options.isNetworkAccessAllowed = false
-        options.deliveryMode = .highQualityFormat
-        options.resizeMode = .fast
+        let targetSize = CGSize(width: maxPixelSize, height: maxPixelSize)
+        // Try highQualityFormat first; fall back to fastFormat (and smaller size) for iCloud-optimized assets
+        // so local previews never render blank while keeping isNetworkAccessAllowed = false.
+        let attempts: [(CGSize, PHImageRequestOptionsDeliveryMode)] = [
+            (targetSize, .highQualityFormat),
+            (targetSize, .fastFormat),
+            (CGSize(width: 400, height: 400), .fastFormat)
+        ]
 
-        var result: NSImage?
-        let size = CGSize(width: maxPixelSize, height: maxPixelSize)
-        PHImageManager.default().requestImage(
-            for: asset,
-            targetSize: size,
-            contentMode: .aspectFill,
-            options: options
-        ) { image, _ in
-            if let image {
-                result = image
+        for (size, mode) in attempts {
+            let options = PHImageRequestOptions()
+            options.isSynchronous = true
+            options.isNetworkAccessAllowed = false
+            options.deliveryMode = mode
+            options.resizeMode = .fast
+
+            var result: NSImage?
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: size,
+                contentMode: .aspectFit,
+                options: options
+            ) { image, _ in
+                if let image {
+                    result = image
+                }
+            }
+            if let result {
+                return result
             }
         }
-        return result
+        return nil
     }
 }
 
@@ -156,7 +170,7 @@ final class LensVaultViewModel: ObservableObject {
         didSet { syncHTTPMCPServer() }
     }
     @Published var httpMCPPort: Int = 48120
-    @Published var statusMessage: String = "Ready (FTS5 fallback active until model weights are installed)"
+    @Published var statusMessage: String = "Ready — built-in macOS Vision OCR + 1,300+ scene tags active (zero downloads)."
 
     private var store: DatabaseStore?
     private var httpServer: LocalHTTPMCPServer?
@@ -310,7 +324,7 @@ final class LensVaultViewModel: ObservableObject {
     func syncApplePhotos() {
         guard let store else { return }
         isIndexing = true
-        statusMessage = "Syncing Apple Photos + Vision OCR, GPS Places & feature prints..."
+        statusMessage = "Syncing Apple Photos metadata & GPS..."
 
         Task {
             let status = await PHPhotoLibrary.requestAuthorization(for: .readWrite)
@@ -327,11 +341,25 @@ final class LensVaultViewModel: ObservableObject {
                     let indexer = MediaIndexer(store: bgStore, enableVision: true)
                     return try await indexer.syncPhotoLibrary(
                         provider: SystemPhotoLibraryProvider(),
-                        allowNetworkAccess: false
+                        allowNetworkAccess: false,
+                        onMetadataSynced: { count in
+                            DispatchQueue.main.async {
+                                self.statusMessage = "Loaded \(count) Apple Photos — running on-device Vision OCR & scene tags..."
+                                self.reloadItems()
+                            }
+                        },
+                        onVisionProgress: { done, total in
+                            DispatchQueue.main.async {
+                                self.statusMessage = "Vision AI tagging & OCR: \(done) / \(total)..."
+                                if done % 15 == 0 || done == total {
+                                    self.reloadItems()
+                                }
+                            }
+                        }
                     )
                 }.value
                 isIndexing = false
-                statusMessage = "Synced \(summary.syncedCount) Apple Photos (\(summary.ocrProcessedCount) OCR/Vision-indexed locally)."
+                statusMessage = "Synced \(summary.syncedCount) Apple Photos (\(summary.ocrProcessedCount) Vision-tagged & OCR-indexed locally)."
                 reloadItems()
             } catch {
                 isIndexing = false
@@ -347,7 +375,7 @@ final class LensVaultViewModel: ObservableObject {
         }
         let folders = watchedFolders
         isIndexing = true
-        statusMessage = "Indexing \(folders.count) folder(s)..."
+        statusMessage = "Indexing \(folders.count) folder(s) with Vision OCR & scene tags..."
 
         let dbPath = store.path
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
@@ -775,6 +803,7 @@ final class ThumbnailBox: ObservableObject {
 struct ThumbnailImageView: View {
     let item: MediaItem
     let maxPixelSize: Int
+    var contentMode: ContentMode = .fill
     @StateObject private var box = ThumbnailBox()
 
     var body: some View {
@@ -783,9 +812,15 @@ struct ThumbnailImageView: View {
                 .fill(Color.secondary.opacity(0.14))
 
             if let image = box.image {
-                Image(nsImage: image)
-                    .resizable()
-                    .scaledToFill()
+                if contentMode == .fit {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFit()
+                } else {
+                    Image(nsImage: image)
+                        .resizable()
+                        .scaledToFill()
+                }
             } else {
                 Image(systemName: item.isVideo ? "video.fill" : "photo")
                     .font(.title2)
@@ -814,7 +849,7 @@ struct MediaGridCard: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             ZStack(alignment: .topTrailing) {
-                ThumbnailImageView(item: item, maxPixelSize: 320)
+                ThumbnailImageView(item: item, maxPixelSize: 320, contentMode: .fill)
                     .frame(height: 130)
 
                 HStack(spacing: 4) {
@@ -845,7 +880,12 @@ struct MediaGridCard: View {
                 .fontWeight(.medium)
                 .lineLimit(1)
 
-            if !item.ocrText.isEmpty {
+            if !item.visualTags.isEmpty {
+                Text(item.visualTags)
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            } else if !item.ocrText.isEmpty {
                 Text(item.ocrText.replacingOccurrences(of: "\n", with: " "))
                     .font(.caption2)
                     .foregroundStyle(.secondary)
@@ -887,6 +927,7 @@ struct PlacesMapWorkspaceView: View {
                 systemImage: "map",
                 description: Text("Sync Apple Photos or index folders with EXIF GPS metadata to explore your photos on the map.")
             )
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             VStack(alignment: .leading, spacing: 10) {
                 Map {
@@ -896,15 +937,13 @@ struct PlacesMapWorkspaceView: View {
                                 Button {
                                     viewModel.previewItem = item
                                 } label: {
-                                    VStack(spacing: 2) {
-                                        ThumbnailImageView(item: item, maxPixelSize: 80)
-                                            .frame(width: 38, height: 38)
-                                            .overlay(
-                                                RoundedRectangle(cornerRadius: 8)
-                                                    .stroke(Color.white, lineWidth: 2)
-                                            )
-                                            .shadow(radius: 3)
-                                    }
+                                    ThumbnailImageView(item: item, maxPixelSize: 80, contentMode: .fill)
+                                        .frame(width: 38, height: 38)
+                                        .overlay(
+                                            RoundedRectangle(cornerRadius: 8)
+                                                .stroke(Color.white, lineWidth: 2)
+                                        )
+                                        .shadow(radius: 3)
                                 }
                                 .buttonStyle(.plain)
                             }
@@ -912,7 +951,7 @@ struct PlacesMapWorkspaceView: View {
                     }
                 }
                 .mapStyle(.standard)
-                .frame(minHeight: 360)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .cornerRadius(10)
 
                 Text("\(viewModel.geotaggedItems.count) geotagged item(s) — click any pin to preview")
@@ -994,6 +1033,7 @@ struct DuplicatesWorkspaceView: View {
                     systemImage: "sparkles.rectangle.stack",
                     description: Text("Sync Apple Photos or index watched folders to generate Vision feature prints and compare across sources.")
                 )
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
             } else {
                 ScrollView {
                     VStack(alignment: .leading, spacing: 16) {
@@ -1097,8 +1137,14 @@ struct PreviewSheetView: View {
                 Button("Close") { dismiss() }
             }
 
-            ThumbnailImageView(item: item, maxPixelSize: 1024)
-                .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 360)
+            if item.isVideo, let path = item.filePath {
+                VideoPlayer(player: AVPlayer(url: URL(fileURLWithPath: path)))
+                    .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 360)
+                    .cornerRadius(8)
+            } else {
+                ThumbnailImageView(item: item, maxPixelSize: 1024, contentMode: .fit)
+                    .frame(maxWidth: .infinity, minHeight: 300, maxHeight: 360)
+            }
 
             HStack(spacing: 12) {
                 Label(item.sourceType.rawValue, systemImage: item.sourceType == .photokit ? "photo.on.rectangle" : "folder")
@@ -1112,6 +1158,23 @@ struct PreviewSheetView: View {
             .font(.caption)
             .foregroundStyle(.secondary)
 
+            if !item.visualTags.isEmpty {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Detected Visual Scenes & Objects (Apple Vision)").font(.subheadline).fontWeight(.semibold)
+                    ScrollView(.horizontal, showsIndicators: false) {
+                        HStack(spacing: 6) {
+                            ForEach(item.visualTags.components(separatedBy: ", "), id: \.self) { tag in
+                                Text(tag)
+                                    .font(.caption)
+                                    .padding(.horizontal, 8)
+                                    .padding(.vertical, 3)
+                                    .background(Color.accentColor.opacity(0.15), in: Capsule())
+                            }
+                        }
+                    }
+                }
+            }
+
             if !item.ocrText.isEmpty {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("Extracted OCR Text").font(.subheadline).fontWeight(.semibold)
@@ -1121,7 +1184,7 @@ struct PreviewSheetView: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(height: 100)
+                    .frame(height: 90)
                     .padding(8)
                     .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 }
@@ -1136,14 +1199,14 @@ struct PreviewSheetView: View {
                             .textSelection(.enabled)
                             .frame(maxWidth: .infinity, alignment: .leading)
                     }
-                    .frame(height: 100)
+                    .frame(height: 90)
                     .padding(8)
                     .background(Color.secondary.opacity(0.08), in: RoundedRectangle(cornerRadius: 8))
                 }
             }
         }
         .padding()
-        .frame(width: 680, height: 620)
+        .frame(width: 700, height: 640)
     }
 }
 
@@ -1153,7 +1216,7 @@ struct QuickSearchView: View {
 
     var body: some View {
         VStack(spacing: 10) {
-            TextField("Search photos, OCR text, or video transcripts...", text: $viewModel.searchQuery)
+            TextField("Search scenes (tree, food, sunset), OCR text, or transcripts...", text: $viewModel.searchQuery)
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: viewModel.searchQuery) { _, _ in
                     viewModel.reloadItems()
@@ -1164,11 +1227,16 @@ struct QuickSearchView: View {
                     ForEach(Array(viewModel.items.enumerated()), id: \.element.id) { index, item in
                         let isHighlighted = (index == viewModel.quickSearchSelectedIndex)
                         HStack(spacing: 10) {
-                            ThumbnailImageView(item: item, maxPixelSize: 96)
+                            ThumbnailImageView(item: item, maxPixelSize: 96, contentMode: .fill)
                                 .frame(width: 40, height: 40)
                             VStack(alignment: .leading, spacing: 2) {
                                 Text(item.filename).font(.headline).lineLimit(1)
-                                if !item.ocrText.isEmpty {
+                                if !item.visualTags.isEmpty {
+                                    Text(item.visualTags)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                } else if !item.ocrText.isEmpty {
                                     Text(item.ocrText.replacingOccurrences(of: "\n", with: " "))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -1232,9 +1300,9 @@ struct ContentView: View {
             }
             .navigationTitle("LensVault")
         } detail: {
-            VStack(alignment: .leading, spacing: 12) {
-                HStack {
-                    TextField("Hybrid search (OCR, filenames, transcripts)...", text: $viewModel.searchQuery)
+            VStack(alignment: .leading, spacing: 10) {
+                HStack(spacing: 8) {
+                    TextField("Search scenes (tree, sunset), OCR, filenames...", text: $viewModel.searchQuery)
                         .textFieldStyle(.roundedBorder)
                         .onChange(of: viewModel.searchQuery) { _, _ in
                             viewModel.reloadItems()
@@ -1246,31 +1314,36 @@ struct ContentView: View {
                         }
                     }
                     .pickerStyle(.segmented)
-                    .frame(width: 110)
+                    .frame(width: 104)
 
-                    Button("Add Folder...") {
+                    Button("+ Folder") {
                         viewModel.addWatchedFolder()
                     }
+                    .fixedSize()
 
                     Button("Sync Photos") {
                         viewModel.syncApplePhotos()
                     }
                     .disabled(viewModel.isIndexing)
+                    .fixedSize()
 
-                    Button("Batch Convert") {
+                    Button("Convert") {
                         viewModel.showBatchConvertSheet = true
                     }
                     .disabled(viewModel.selectedItemIDs.isEmpty)
+                    .fixedSize()
 
-                    Button("Searchable PDF") {
+                    Button("PDF") {
                         viewModel.exportSelectedToPDF()
                     }
                     .disabled(viewModel.selectedItemIDs.isEmpty)
+                    .fixedSize()
                 }
 
                 Text(viewModel.statusMessage)
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                    .lineLimit(1)
 
                 if viewModel.selectedFilter == .hidden && !viewModel.isHiddenUnlocked {
                     VStack(spacing: 14) {
@@ -1295,14 +1368,17 @@ struct ContentView: View {
                     DuplicatesWorkspaceView(viewModel: viewModel)
                 } else if viewModel.items.isEmpty {
                     ContentUnavailableView(
-                        viewModel.selectedFilter == .hidden ? "No Hidden Items" : "No Indexed Media Yet",
+                        viewModel.selectedFilter == .hidden ? "No Hidden Items" : (viewModel.searchQuery.isEmpty ? "No Indexed Media Yet" : "No Matches for \"\(viewModel.searchQuery)\""),
                         systemImage: viewModel.selectedFilter == .hidden ? "eye.slash" : "photo.on.rectangle.angled",
                         description: Text(
                             viewModel.selectedFilter == .hidden
                                 ? "Right-click any photo or screenshot and choose Hide Item to store it here."
-                                : "Add a local folder or click Sync Photos to begin zero-import indexing."
+                                : (viewModel.searchQuery.isEmpty
+                                    ? "Add a local folder or click Sync Photos to begin zero-import indexing."
+                                    : "Click Sync Photos once to index built-in macOS Vision scene tags (tree, food, sky, car) and OCR text.")
                         )
                     )
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else if viewModel.viewMode == .grid {
                     ScrollView {
                         LazyVGrid(columns: gridColumns, spacing: 12) {
@@ -1326,7 +1402,7 @@ struct ContentView: View {
                 } else {
                     List(viewModel.items, selection: $viewModel.selectedItemIDs) { item in
                         HStack(spacing: 10) {
-                            ThumbnailImageView(item: item, maxPixelSize: 96)
+                            ThumbnailImageView(item: item, maxPixelSize: 96, contentMode: .fill)
                                 .frame(width: 44, height: 44)
                             VStack(alignment: .leading, spacing: 4) {
                                 HStack {
@@ -1347,7 +1423,12 @@ struct ContentView: View {
                                     Spacer()
                                     Text(item.sourceType.rawValue).font(.caption).foregroundStyle(.secondary)
                                 }
-                                if !item.ocrText.isEmpty {
+                                if !item.visualTags.isEmpty {
+                                    Text(item.visualTags)
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                } else if !item.ocrText.isEmpty {
                                     Text(item.ocrText.replacingOccurrences(of: "\n", with: " "))
                                         .font(.caption)
                                         .foregroundStyle(.secondary)
@@ -1368,8 +1449,9 @@ struct ContentView: View {
                 }
             }
             .padding()
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
-        .frame(minWidth: 1020, minHeight: 640)
+        .frame(minWidth: 960, minHeight: 620)
         .sheet(item: $viewModel.previewItem) { item in
             PreviewSheetView(
                 item: item,
@@ -1387,7 +1469,7 @@ struct ContentView: View {
 
     @ViewBuilder
     private func itemContextMenu(for item: MediaItem) -> some View {
-        Button("Preview & OCR Text") { viewModel.previewItem = item }
+        Button("Preview & Details") { viewModel.previewItem = item }
         Button("Copy Image") { _ = viewModel.copyImageToPasteboard(item) }
         if !item.ocrText.isEmpty {
             Button("Copy OCR Text") { _ = viewModel.copyOCRTextToPasteboard(item) }

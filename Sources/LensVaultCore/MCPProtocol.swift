@@ -182,7 +182,8 @@ public final class MCPToolRouter {
             "isScreenshot": item.isScreenshot,
             "isVideo": item.isVideo,
             "ocrText": item.ocrText,
-            "transcriptText": item.transcriptText
+            "transcriptText": item.transcriptText,
+            "visualTags": item.visualTags
         ]
         if let filePath = item.filePath { dict["filePath"] = filePath }
         if let phID = item.phAssetLocalIdentifier { dict["phAssetLocalIdentifier"] = phID }

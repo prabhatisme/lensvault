@@ -342,6 +342,23 @@ import UniformTypeIdentifiers
     #expect(hits.first?.id == video.id)
 }
 
+@Test func visualSceneTagsIndexIntoFTS5Search() throws {
+    let store = try DatabaseStore(path: ":memory:")
+    let photo = MediaItem(
+        id: "pk:TREE-001",
+        sourceType: .photokit,
+        phAssetLocalIdentifier: "TREE-001",
+        filename: "IMG_8064.HEIC",
+        visualTags: "tree, forest, outdoor, nature, sky"
+    )
+    try store.upsert(photo)
+
+    let hits = try store.searchFTS(query: "tree")
+    #expect(hits.first?.id == photo.id)
+    let fetched = try store.fetchItem(id: photo.id)
+    #expect(fetched?.visualTags.contains("forest") == true)
+}
+
 private func createGeotaggedJPEG(at url: URL, latitude: Double, longitude: Double) throws {
     let colorSpace = CGColorSpaceCreateDeviceRGB()
     let context = CGContext(

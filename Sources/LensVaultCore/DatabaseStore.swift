@@ -25,7 +25,7 @@ public final class DatabaseStore {
         id, source_type, ph_asset_local_identifier, file_path, filename,
         file_size, sha256, is_icloud_only, has_faces, is_favorite,
         is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at,
-        is_hidden, latitude, longitude
+        is_hidden, latitude, longitude, visual_tags
         """
 
     public static var defaultDatabaseURL: URL {
@@ -79,7 +79,8 @@ public final class DatabaseStore {
             is_hidden INTEGER NOT NULL DEFAULT 0,
             feature_print BLOB,
             latitude REAL,
-            longitude REAL
+            longitude REAL,
+            visual_tags TEXT NOT NULL DEFAULT ''
         );
         """)
 
@@ -88,6 +89,7 @@ public final class DatabaseStore {
         _ = try? execute("ALTER TABLE media_items ADD COLUMN feature_print BLOB;")
         _ = try? execute("ALTER TABLE media_items ADD COLUMN latitude REAL;")
         _ = try? execute("ALTER TABLE media_items ADD COLUMN longitude REAL;")
+        _ = try? execute("ALTER TABLE media_items ADD COLUMN visual_tags TEXT NOT NULL DEFAULT '';")
 
         try execute("CREATE INDEX IF NOT EXISTS idx_media_sha256 ON media_items(sha256);")
         try execute("CREATE INDEX IF NOT EXISTS idx_media_created_at ON media_items(created_at DESC);")
@@ -95,15 +97,43 @@ public final class DatabaseStore {
         try execute("CREATE INDEX IF NOT EXISTS idx_media_hidden ON media_items(is_hidden, created_at DESC);")
         try execute("CREATE INDEX IF NOT EXISTS idx_media_geo ON media_items(latitude, longitude);")
 
+        // Ensure media_fts includes visual_tags; rebuild cleanly if migrating from an older FTS5 schema.
+        let ftsHasVisualTags = ftsTableHasColumn("visual_tags")
+        if !ftsHasVisualTags {
+            _ = try? execute("DROP TABLE IF EXISTS media_fts;")
+        }
+
         try execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
             id UNINDEXED,
             filename,
             ocr_text,
             transcript_text,
+            visual_tags,
             tokenize='unicode61'
         );
         """)
+
+        if !ftsHasVisualTags {
+            try execute("""
+            INSERT INTO media_fts (id, filename, ocr_text, transcript_text, visual_tags)
+            SELECT id, filename, ocr_text, transcript_text, visual_tags FROM media_items;
+            """)
+        }
+    }
+
+    private func ftsTableHasColumn(_ name: String) -> Bool {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "PRAGMA table_info(media_fts);", -1, &stmt, nil) == SQLITE_OK else {
+            return false
+        }
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let ptr = sqlite3_column_text(stmt, 1), String(cString: ptr) == name {
+                return true
+            }
+        }
+        return false
     }
 
     public func currentJournalMode() throws -> String {
@@ -124,8 +154,8 @@ public final class DatabaseStore {
             id, source_type, ph_asset_local_identifier, file_path, filename,
             file_size, sha256, is_icloud_only, has_faces, is_favorite,
             is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at,
-            is_hidden, latitude, longitude
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_hidden, latitude, longitude, visual_tags
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             source_type=excluded.source_type,
             ph_asset_local_identifier=excluded.ph_asset_local_identifier,
@@ -144,7 +174,8 @@ public final class DatabaseStore {
             modified_at=excluded.modified_at,
             is_hidden=excluded.is_hidden,
             latitude=excluded.latitude,
-            longitude=excluded.longitude;
+            longitude=excluded.longitude,
+            visual_tags=excluded.visual_tags;
         """
 
         var stmt: OpaquePointer?
@@ -172,6 +203,7 @@ public final class DatabaseStore {
         sqlite3_bind_int(stmt, 17, item.isHidden ? 1 : 0)
         bindOptionalDouble(stmt, 18, item.latitude)
         bindOptionalDouble(stmt, 19, item.longitude)
+        bindText(stmt, 20, item.visualTags)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.executeFailed(lastErrorMessage())
@@ -254,8 +286,8 @@ public final class DatabaseStore {
         }
         var results: [(MediaItem, Data)] = []
         while sqlite3_step(stmt) == SQLITE_ROW {
-            guard let item = parseRow(stmt), let blob = sqlite3_column_blob(stmt, 19) else { continue }
-            let byteCount = Int(sqlite3_column_bytes(stmt, 19))
+            guard let item = parseRow(stmt), let blob = sqlite3_column_blob(stmt, 20) else { continue }
+            let byteCount = Int(sqlite3_column_bytes(stmt, 20))
             guard byteCount > 0 else { continue }
             let data = Data(bytes: blob, count: byteCount)
             results.append((item, data))
@@ -453,7 +485,7 @@ public final class DatabaseStore {
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(
             db,
-            "INSERT INTO media_fts (id, filename, ocr_text, transcript_text) VALUES (?, ?, ?, ?);",
+            "INSERT INTO media_fts (id, filename, ocr_text, transcript_text, visual_tags) VALUES (?, ?, ?, ?, ?);",
             -1,
             &stmt,
             nil
@@ -464,6 +496,7 @@ public final class DatabaseStore {
         bindText(stmt, 2, item.filename)
         bindText(stmt, 3, item.ocrText)
         bindText(stmt, 4, item.transcriptText)
+        bindText(stmt, 5, item.visualTags)
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.executeFailed(lastErrorMessage())
         }
@@ -485,6 +518,7 @@ public final class DatabaseStore {
         let transcript = sqlite3_column_text(stmt, 13).map { String(cString: $0) } ?? ""
         let lat: Double? = sqlite3_column_type(stmt, 17) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 17)
         let lon: Double? = sqlite3_column_type(stmt, 18) == SQLITE_NULL ? nil : sqlite3_column_double(stmt, 18)
+        let visualTags = sqlite3_column_text(stmt, 19).map { String(cString: $0) } ?? ""
 
         return MediaItem(
             id: String(cString: idPtr),
@@ -502,6 +536,7 @@ public final class DatabaseStore {
             isHidden: sqlite3_column_int(stmt, 16) != 0,
             ocrText: ocr,
             transcriptText: transcript,
+            visualTags: visualTags,
             latitude: lat,
             longitude: lon,
             createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 14)),

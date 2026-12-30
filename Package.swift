@@ -39,7 +39,8 @@ let package = Package(
                 .linkedFramework("Carbon"),
                 .linkedFramework("LocalAuthentication"),
                 .linkedFramework("MapKit"),
-                .linkedFramework("Speech")
+                .linkedFramework("Speech"),
+                .linkedFramework("AVKit")
             ]
         ),
         .executableTarget(

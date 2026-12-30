@@ -79,18 +79,21 @@ public final class MediaIndexer {
                 let existing = try store.fetchItem(id: itemID)
                 if let existing,
                    existing.fileSize == fileSize,
-                   abs(existing.modifiedAt.timeIntervalSince(modifiedAt)) < 1.0 {
+                   abs(existing.modifiedAt.timeIntervalSince(modifiedAt)) < 1.0,
+                   (!enableVision || !isImage || !existing.visualTags.isEmpty) {
                     skipped += 1
                     continue
                 }
 
-                var ocrText = ""
-                var hasFaces = false
+                var ocrText = existing?.ocrText ?? ""
+                var hasFaces = existing?.hasFaces ?? false
+                var visualTags = existing?.visualTags ?? ""
                 var featurePrintData: Data?
                 if isImage && enableVision {
                     if let analysis = try? VisionAnalyzer.analyzeImage(at: fileURL) {
                         ocrText = analysis.ocrText
                         hasFaces = analysis.hasFaces
+                        visualTags = analysis.visualTags
                         featurePrintData = analysis.featurePrintData
                     }
                 }
@@ -119,6 +122,7 @@ public final class MediaIndexer {
                     isHidden: existing?.isHidden ?? false,
                     ocrText: ocrText,
                     transcriptText: existing?.transcriptText ?? "",
+                    visualTags: visualTags,
                     latitude: coord?.latitude ?? existing?.latitude,
                     longitude: coord?.longitude ?? existing?.longitude,
                     createdAt: createdAt,
@@ -142,35 +146,22 @@ public final class MediaIndexer {
         )
     }
 
+    /// Two-phase Apple Photos sync:
+    /// Phase 1 upserts all asset metadata + GPS immediately (< 0.2s) and calls `onMetadataSynced`.
+    /// Phase 2 runs Vision OCR, 1,300+ scene/object tags, and perceptual feature prints locally with live progress.
     public func syncPhotoLibrary(
         provider: PhotoLibraryProvider,
-        allowNetworkAccess: Bool = false
+        allowNetworkAccess: Bool = false,
+        onMetadataSynced: ((Int) -> Void)? = nil,
+        onVisionProgress: ((Int, Int) -> Void)? = nil
     ) async throws -> PhotoSyncSummary {
         let assets = try await provider.fetchAssets(allowNetworkAccess: allowNetworkAccess)
         var synced = 0
-        var ocrProcessed = 0
+        var visionQueue: [PhotoAssetDescriptor] = []
 
         for asset in assets {
             let itemID = "pk:\(asset.localIdentifier)"
             let existing = try store.fetchItem(id: itemID)
-
-            var ocrText = existing?.ocrText ?? ""
-            var hasFaces = existing?.hasFaces ?? false
-            var featurePrintData: Data?
-            let alreadyHasFeaturePrint = (try? store.hasFeaturePrint(id: itemID)) ?? false
-
-            if enableVision && !asset.isVideo && (ocrText.isEmpty || !alreadyHasFeaturePrint) {
-                if let cgImage = provider.loadLocalCGImage(localIdentifier: asset.localIdentifier, maxDimension: 1024),
-                   let analysis = try? VisionAnalyzer.analyzeCGImage(cgImage) {
-                    if ocrText.isEmpty {
-                        ocrText = analysis.ocrText
-                        hasFaces = analysis.hasFaces
-                        ocrProcessed += 1
-                    }
-                    featurePrintData = analysis.featurePrintData
-                }
-            }
-
             let item = MediaItem(
                 id: itemID,
                 sourceType: .photokit,
@@ -180,24 +171,72 @@ public final class MediaIndexer {
                 fileSize: existing?.fileSize ?? 0,
                 sha256: existing?.sha256,
                 isICloudOnly: asset.isICloudOnly,
-                hasFaces: hasFaces,
+                hasFaces: existing?.hasFaces ?? false,
                 isFavorite: asset.isFavorite,
                 isScreenshot: asset.isScreenshot,
                 isVideo: asset.isVideo,
                 isHidden: existing?.isHidden ?? false,
-                ocrText: ocrText,
+                ocrText: existing?.ocrText ?? "",
                 transcriptText: existing?.transcriptText ?? "",
+                visualTags: existing?.visualTags ?? "",
                 latitude: asset.latitude ?? existing?.latitude,
                 longitude: asset.longitude ?? existing?.longitude,
                 createdAt: asset.createdAt,
                 modifiedAt: asset.modifiedAt
             )
             try store.upsert(item)
-            if let featurePrintData {
-                try? store.upsertFeaturePrint(id: itemID, data: featurePrintData)
-            }
             synced += 1
+
+            if enableVision && !asset.isVideo {
+                let alreadyHasFP = (try? store.hasFeaturePrint(id: itemID)) ?? false
+                if item.visualTags.isEmpty || !alreadyHasFP {
+                    visionQueue.append(asset)
+                }
+            }
         }
+
+        onMetadataSynced?(synced)
+
+        var ocrProcessed = 0
+        let totalToAnalyze = visionQueue.count
+        for (index, asset) in visionQueue.enumerated() {
+            let itemID = "pk:\(asset.localIdentifier)"
+            guard let existing = try store.fetchItem(id: itemID) else { continue }
+            if let cgImage = provider.loadLocalCGImage(localIdentifier: asset.localIdentifier, maxDimension: 768),
+               let analysis = try? VisionAnalyzer.analyzeCGImage(cgImage) {
+                let updated = MediaItem(
+                    id: existing.id,
+                    sourceType: existing.sourceType,
+                    phAssetLocalIdentifier: existing.phAssetLocalIdentifier,
+                    filePath: existing.filePath,
+                    filename: existing.filename,
+                    fileSize: existing.fileSize,
+                    sha256: existing.sha256,
+                    isICloudOnly: existing.isICloudOnly,
+                    hasFaces: analysis.hasFaces || existing.hasFaces,
+                    isFavorite: existing.isFavorite,
+                    isScreenshot: existing.isScreenshot,
+                    isVideo: existing.isVideo,
+                    isHidden: existing.isHidden,
+                    ocrText: existing.ocrText.isEmpty ? analysis.ocrText : existing.ocrText,
+                    transcriptText: existing.transcriptText,
+                    visualTags: analysis.visualTags.isEmpty ? existing.visualTags : analysis.visualTags,
+                    latitude: existing.latitude,
+                    longitude: existing.longitude,
+                    createdAt: existing.createdAt,
+                    modifiedAt: existing.modifiedAt
+                )
+                try store.upsert(updated)
+                if let fp = analysis.featurePrintData {
+                    try? store.upsertFeaturePrint(id: itemID, data: fp)
+                }
+                ocrProcessed += 1
+            }
+            if (index + 1) % 5 == 0 || (index + 1) == totalToAnalyze {
+                onVisionProgress?(index + 1, totalToAnalyze)
+            }
+        }
+
         return PhotoSyncSummary(syncedCount: synced, ocrProcessedCount: ocrProcessed)
     }
 }

@@ -19,17 +19,20 @@ public struct VisionAnalysisResult: Equatable, Sendable {
     public let hasFaces: Bool
     public let blocks: [OCRTextBlock]
     public let featurePrintData: Data?
+    public let visualTags: String
 
     public init(
         ocrText: String,
         hasFaces: Bool,
         blocks: [OCRTextBlock] = [],
-        featurePrintData: Data? = nil
+        featurePrintData: Data? = nil,
+        visualTags: String = ""
     ) {
         self.ocrText = ocrText
         self.hasFaces = hasFaces
         self.blocks = blocks
         self.featurePrintData = featurePrintData
+        self.visualTags = visualTags
     }
 }
 
@@ -142,21 +145,26 @@ public enum VisionAnalyzer {
 
         let faceRequest = VNDetectFaceRectanglesRequest()
         let featurePrintRequest = VNGenerateImageFeaturePrintRequest()
+        let classifyRequest = VNClassifyImageRequest()
 
         var featurePrintData: Data?
         var hasFaces = false
+        var visualTags = ""
 
         do {
-            try handler.perform([textRequest, faceRequest, featurePrintRequest])
+            try handler.perform([textRequest, faceRequest, featurePrintRequest, classifyRequest])
             hasFaces = (faceRequest.results?.isEmpty == false)
             if let observation = featurePrintRequest.results?.first as? VNFeaturePrintObservation,
                let archived = try? NSKeyedArchiver.archivedData(withRootObject: observation, requiringSecureCoding: true) {
                 featurePrintData = visionMagic + archived
             }
+            visualTags = extractVisualTags(from: classifyRequest)
         } catch {
-            // If featurePrintRequest fails in a headless/sandboxed runner, still run OCR + face detection.
+            // If featurePrint/classify fails in a headless/sandboxed runner, still run OCR + face detection.
             try? handler.perform([textRequest, faceRequest])
             hasFaces = (faceRequest.results?.isEmpty == false)
+            try? handler.perform([classifyRequest])
+            visualTags = extractVisualTags(from: classifyRequest)
         }
 
         if featurePrintData == nil, let cgImage = fallbackCGImage {
@@ -168,8 +176,19 @@ public enum VisionAnalyzer {
             ocrText: ocrText,
             hasFaces: hasFaces,
             blocks: blocks,
-            featurePrintData: featurePrintData
+            featurePrintData: featurePrintData,
+            visualTags: visualTags
         )
+    }
+
+    private static func extractVisualTags(from request: VNClassifyImageRequest) -> String {
+        guard let observations = request.results else { return "" }
+        let labels = observations
+            .filter { $0.confidence >= 0.15 }
+            .sorted { $0.confidence > $1.confidence }
+            .prefix(12)
+            .map { $0.identifier.replacingOccurrences(of: "_", with: " ") }
+        return labels.joined(separator: ", ")
     }
 
     private static func loadCGImage(at url: URL) -> CGImage? {

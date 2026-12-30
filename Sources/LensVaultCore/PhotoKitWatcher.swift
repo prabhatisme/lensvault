@@ -95,30 +95,36 @@ public final class SystemPhotoLibraryProvider: PhotoLibraryProvider {
     }
 
     /// Loads a locally cached thumbnail/derivative without triggering iCloud network downloads.
+    /// Falls back to `.fastFormat` if `.highQualityFormat` is not cached locally for iCloud-optimized assets.
     public func loadLocalCGImage(localIdentifier: String, maxDimension: CGFloat = 1024) -> CGImage? {
         let fetched = PHAsset.fetchAssets(withLocalIdentifiers: [localIdentifier], options: nil)
         guard let asset = fetched.firstObject else { return nil }
 
-        let options = PHImageRequestOptions()
-        options.isSynchronous = true
-        options.isNetworkAccessAllowed = false
-        options.deliveryMode = .highQualityFormat
-        options.resizeMode = .fast
-
-        var resultCGImage: CGImage?
         let targetSize = CGSize(width: maxDimension, height: maxDimension)
-        PHImageManager.default().requestImage(
-            for: asset,
-            targetSize: targetSize,
-            contentMode: .aspectFit,
-            options: options
-        ) { image, _ in
-            if let nsImage = image {
-                var rect = NSRect(origin: .zero, size: nsImage.size)
-                resultCGImage = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+        for deliveryMode in [PHImageRequestOptionsDeliveryMode.highQualityFormat, .fastFormat] {
+            let options = PHImageRequestOptions()
+            options.isSynchronous = true
+            options.isNetworkAccessAllowed = false
+            options.deliveryMode = deliveryMode
+            options.resizeMode = .fast
+
+            var resultCGImage: CGImage?
+            PHImageManager.default().requestImage(
+                for: asset,
+                targetSize: targetSize,
+                contentMode: .aspectFit,
+                options: options
+            ) { image, _ in
+                if let nsImage = image {
+                    var rect = NSRect(origin: .zero, size: nsImage.size)
+                    resultCGImage = nsImage.cgImage(forProposedRect: &rect, context: nil, hints: nil)
+                }
+            }
+            if let resultCGImage {
+                return resultCGImage
             }
         }
-        return resultCGImage
+        return nil
     }
 }
 
