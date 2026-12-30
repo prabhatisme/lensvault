@@ -23,7 +23,9 @@ let package = Package(
                 .linkedFramework("ImageIO"),
                 .linkedFramework("AVFoundation"),
                 .linkedFramework("Network"),
-                .linkedFramework("AppKit")
+                .linkedFramework("AppKit"),
+                .linkedFramework("CoreText"),
+                .linkedFramework("PDFKit")
             ]
         ),
         .executableTarget(
@@ -32,7 +34,8 @@ let package = Package(
             linkerSettings: [
                 .linkedFramework("AppKit"),
                 .linkedFramework("SwiftUI"),
-                .linkedFramework("Carbon")
+                .linkedFramework("Carbon"),
+                .linkedFramework("LocalAuthentication")
             ]
         ),
         .executableTarget(

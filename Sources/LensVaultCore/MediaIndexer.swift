@@ -76,7 +76,8 @@ public final class MediaIndexer {
                 let createdAt = values.creationDate ?? modifiedAt
                 let itemID = "fs:\(fileURL.path)"
 
-                if let existing = try store.fetchItem(id: itemID),
+                let existing = try store.fetchItem(id: itemID)
+                if let existing,
                    existing.fileSize == fileSize,
                    abs(existing.modifiedAt.timeIntervalSince(modifiedAt)) < 1.0 {
                     skipped += 1
@@ -109,11 +110,12 @@ public final class MediaIndexer {
                     sha256: sha256,
                     isICloudOnly: false,
                     hasFaces: hasFaces,
-                    isFavorite: false,
+                    isFavorite: existing?.isFavorite ?? false,
                     isScreenshot: isScreenshot,
                     isVideo: isVideo,
+                    isHidden: existing?.isHidden ?? false,
                     ocrText: ocrText,
-                    transcriptText: "",
+                    transcriptText: existing?.transcriptText ?? "",
                     createdAt: createdAt,
                     modifiedAt: modifiedAt
                 )
@@ -169,6 +171,7 @@ public final class MediaIndexer {
                 isFavorite: asset.isFavorite,
                 isScreenshot: asset.isScreenshot,
                 isVideo: asset.isVideo,
+                isHidden: existing?.isHidden ?? false,
                 ocrText: ocrText,
                 transcriptText: existing?.transcriptText ?? "",
                 createdAt: asset.createdAt,

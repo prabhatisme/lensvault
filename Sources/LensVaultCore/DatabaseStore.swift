@@ -68,13 +68,18 @@ public final class DatabaseStore {
             ocr_text TEXT NOT NULL DEFAULT '',
             transcript_text TEXT NOT NULL DEFAULT '',
             created_at REAL NOT NULL,
-            modified_at REAL NOT NULL
+            modified_at REAL NOT NULL,
+            is_hidden INTEGER NOT NULL DEFAULT 0
         );
         """)
+
+        // Safe in-place migration for databases created before `is_hidden` existed.
+        _ = try? execute("ALTER TABLE media_items ADD COLUMN is_hidden INTEGER NOT NULL DEFAULT 0;")
 
         try execute("CREATE INDEX IF NOT EXISTS idx_media_sha256 ON media_items(sha256);")
         try execute("CREATE INDEX IF NOT EXISTS idx_media_created_at ON media_items(created_at DESC);")
         try execute("CREATE INDEX IF NOT EXISTS idx_media_screenshot ON media_items(is_screenshot, created_at DESC);")
+        try execute("CREATE INDEX IF NOT EXISTS idx_media_hidden ON media_items(is_hidden, created_at DESC);")
 
         try execute("""
         CREATE VIRTUAL TABLE IF NOT EXISTS media_fts USING fts5(
@@ -104,8 +109,8 @@ public final class DatabaseStore {
         INSERT INTO media_items (
             id, source_type, ph_asset_local_identifier, file_path, filename,
             file_size, sha256, is_icloud_only, has_faces, is_favorite,
-            is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(id) DO UPDATE SET
             source_type=excluded.source_type,
             ph_asset_local_identifier=excluded.ph_asset_local_identifier,
@@ -121,7 +126,8 @@ public final class DatabaseStore {
             ocr_text=excluded.ocr_text,
             transcript_text=excluded.transcript_text,
             created_at=excluded.created_at,
-            modified_at=excluded.modified_at;
+            modified_at=excluded.modified_at,
+            is_hidden=excluded.is_hidden;
         """
 
         var stmt: OpaquePointer?
@@ -146,6 +152,7 @@ public final class DatabaseStore {
         bindText(stmt, 14, item.transcriptText)
         sqlite3_bind_double(stmt, 15, item.createdAt.timeIntervalSince1970)
         sqlite3_bind_double(stmt, 16, item.modifiedAt.timeIntervalSince1970)
+        sqlite3_bind_int(stmt, 17, item.isHidden ? 1 : 0)
 
         guard sqlite3_step(stmt) == SQLITE_DONE else {
             throw DatabaseError.executeFailed(lastErrorMessage())
@@ -155,8 +162,26 @@ public final class DatabaseStore {
         try insertFTS(item)
     }
 
+    public func setHidden(id: String, hidden: Bool) throws {
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, "UPDATE media_items SET is_hidden = ? WHERE id = ?;", -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(lastErrorMessage())
+        }
+        sqlite3_bind_int(stmt, 1, hidden ? 1 : 0)
+        bindText(stmt, 2, id)
+        guard sqlite3_step(stmt) == SQLITE_DONE else {
+            throw DatabaseError.executeFailed(lastErrorMessage())
+        }
+    }
+
     public func fetchItem(id: String) throws -> MediaItem? {
-        let sql = "SELECT * FROM media_items WHERE id = ? LIMIT 1;"
+        let sql = """
+        SELECT id, source_type, ph_asset_local_identifier, file_path, filename,
+               file_size, sha256, is_icloud_only, has_faces, is_favorite,
+               is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden
+        FROM media_items WHERE id = ? LIMIT 1;
+        """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -169,8 +194,14 @@ public final class DatabaseStore {
         return nil
     }
 
-    public func fetchAll(limit: Int = 200) throws -> [MediaItem] {
-        let sql = "SELECT * FROM media_items ORDER BY created_at DESC LIMIT ?;"
+    public func fetchAll(limit: Int = 200, includeHidden: Bool = false) throws -> [MediaItem] {
+        let whereClause = includeHidden ? "" : "WHERE is_hidden = 0"
+        let sql = """
+        SELECT id, source_type, ph_asset_local_identifier, file_path, filename,
+               file_size, sha256, is_icloud_only, has_faces, is_favorite,
+               is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden
+        FROM media_items \(whereClause) ORDER BY created_at DESC LIMIT ?;
+        """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -186,8 +217,13 @@ public final class DatabaseStore {
         return results
     }
 
-    public func listRecentScreenshots(limit: Int = 20) throws -> [MediaItem] {
-        let sql = "SELECT * FROM media_items WHERE is_screenshot = 1 ORDER BY created_at DESC LIMIT ?;"
+    public func fetchHiddenItems(limit: Int = 200) throws -> [MediaItem] {
+        let sql = """
+        SELECT id, source_type, ph_asset_local_identifier, file_path, filename,
+               file_size, sha256, is_icloud_only, has_faces, is_favorite,
+               is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden
+        FROM media_items WHERE is_hidden = 1 ORDER BY created_at DESC LIMIT ?;
+        """
         var stmt: OpaquePointer?
         defer { sqlite3_finalize(stmt) }
         guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
@@ -203,13 +239,41 @@ public final class DatabaseStore {
         return results
     }
 
-    public func searchFTS(query: String, limit: Int = 50) throws -> [(id: String, rank: Double)] {
+    public func listRecentScreenshots(limit: Int = 20, includeHidden: Bool = false) throws -> [MediaItem] {
+        let hiddenFilter = includeHidden ? "" : "AND is_hidden = 0"
+        let sql = """
+        SELECT id, source_type, ph_asset_local_identifier, file_path, filename,
+               file_size, sha256, is_icloud_only, has_faces, is_favorite,
+               is_screenshot, is_video, ocr_text, transcript_text, created_at, modified_at, is_hidden
+        FROM media_items WHERE is_screenshot = 1 \(hiddenFilter) ORDER BY created_at DESC LIMIT ?;
+        """
+        var stmt: OpaquePointer?
+        defer { sqlite3_finalize(stmt) }
+        guard sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK else {
+            throw DatabaseError.prepareFailed(lastErrorMessage())
+        }
+        sqlite3_bind_int(stmt, 1, Int32(limit))
+        var results: [MediaItem] = []
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            if let item = parseRow(stmt) {
+                results.append(item)
+            }
+        }
+        return results
+    }
+
+    public func searchFTS(query: String, limit: Int = 50, includeHidden: Bool = false) throws -> [(id: String, rank: Double)] {
         let sanitized = sanitizeFTSQuery(query)
         guard !sanitized.isEmpty else { return [] }
 
+        let hiddenJoin = includeHidden
+            ? ""
+            : "JOIN media_items m ON m.id = media_fts.id AND m.is_hidden = 0"
+
         let sql = """
-        SELECT id, bm25(media_fts) AS rank
+        SELECT media_fts.id, bm25(media_fts) AS rank
         FROM media_fts
+        \(hiddenJoin)
         WHERE media_fts MATCH ?
         ORDER BY rank ASC
         LIMIT ?;
@@ -237,10 +301,10 @@ public final class DatabaseStore {
         let sql = """
         SELECT sha256, file_size, id, COALESCE(file_path, ph_asset_local_identifier, '')
         FROM media_items
-        WHERE sha256 IS NOT NULL AND sha256 != '' AND is_icloud_only = 0
+        WHERE sha256 IS NOT NULL AND sha256 != '' AND is_icloud_only = 0 AND is_hidden = 0
         AND sha256 IN (
             SELECT sha256 FROM media_items
-            WHERE sha256 IS NOT NULL AND sha256 != '' AND is_icloud_only = 0
+            WHERE sha256 IS NOT NULL AND sha256 != '' AND is_icloud_only = 0 AND is_hidden = 0
             GROUP BY sha256 HAVING COUNT(*) > 1
         )
         ORDER BY file_size DESC, sha256 ASC;
@@ -337,6 +401,7 @@ public final class DatabaseStore {
             isFavorite: sqlite3_column_int(stmt, 9) != 0,
             isScreenshot: sqlite3_column_int(stmt, 10) != 0,
             isVideo: sqlite3_column_int(stmt, 11) != 0,
+            isHidden: sqlite3_column_int(stmt, 16) != 0,
             ocrText: ocr,
             transcriptText: transcript,
             createdAt: Date(timeIntervalSince1970: sqlite3_column_double(stmt, 14)),

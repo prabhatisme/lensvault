@@ -1,6 +1,7 @@
 import CoreGraphics
 import Foundation
 import ImageIO
+import PDFKit
 import Testing
 import UniformTypeIdentifiers
 @testable import LensVaultCore
@@ -31,6 +32,34 @@ import UniformTypeIdentifiers
     let screenshots = try store.listRecentScreenshots(limit: 10)
     #expect(screenshots.count == 1)
     #expect(screenshots.first?.phAssetLocalIdentifier == "ABC-123/L0/001")
+}
+
+@Test func hiddenAlbumExcludesItemsFromTimelineSearchAndMCP() throws {
+    let store = try DatabaseStore(path: ":memory:")
+    let secret = MediaItem(
+        id: "secret-1",
+        sourceType: .filesystem,
+        filePath: "/tmp/secret.png",
+        filename: "SecretPasscode.png",
+        isScreenshot: true,
+        ocrText: "VaultRecoveryCode9988"
+    )
+    try store.upsert(secret)
+    try store.setHidden(id: "secret-1", hidden: true)
+
+    #expect(try store.fetchAll(limit: 50).isEmpty)
+    #expect(try store.searchFTS(query: "VaultRecoveryCode9988").isEmpty)
+    #expect(try store.listRecentScreenshots(limit: 10).isEmpty)
+
+    let router = MCPToolRouter(store: store)
+    let mcpResp = router.handleJSONLine(
+        #"{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_media","arguments":{"query":"VaultRecoveryCode9988"}}}"#
+    )
+    #expect(!mcpResp.contains("secret-1"))
+
+    let hidden = try store.fetchHiddenItems(limit: 50)
+    #expect(hidden.count == 1)
+    #expect(hidden.first?.id == "secret-1")
 }
 
 @Test func vectorIndexAccelerateAndRRFFusion() {
@@ -140,22 +169,27 @@ import UniformTypeIdentifiers
     #expect(postResp.contains("find_duplicates"))
 }
 
-@Test func imageConverterAndPDFExporter() throws {
+@Test func imageConverterAndSearchablePDFExporter() throws {
     let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
     try FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
     defer { try? FileManager.default.removeItem(at: tempDir) }
 
     let pngURL = tempDir.appendingPathComponent("input.png")
     let jpgURL = tempDir.appendingPathComponent("output.jpg")
-    let pdfURL = tempDir.appendingPathComponent("combined.pdf")
+    let pdfURL = tempDir.appendingPathComponent("searchable.pdf")
     try createTestPNG(at: pngURL)
 
     try ImageConverter.convert(sourceURL: pngURL, destinationURL: jpgURL, format: .jpeg)
     #expect(FileManager.default.fileExists(atPath: jpgURL.path))
 
-    try PDFExporter.combineImages([pngURL, jpgURL], to: pdfURL)
-    let pdfData = try Data(contentsOf: pdfURL)
-    #expect(pdfData.starts(with: Data("%PDF".utf8)))
+    let blocks: [URL: [OCRTextBlock]] = [
+        pngURL: [OCRTextBlock(text: "LensVault Invoice 2026", boundingBox: CGRect(x: 0.1, y: 0.5, width: 0.8, height: 0.2))]
+    ]
+    try PDFExporter.combineImages([pngURL, jpgURL], to: pdfURL, embedSearchableOCR: true, precomputedBlocks: blocks)
+
+    let pdfDoc = PDFDocument(url: pdfURL)
+    #expect(pdfDoc?.pageCount == 2)
+    #expect(pdfDoc?.string?.contains("LensVault Invoice 2026") == true)
 }
 
 @Test func mediaIndexerSyncsMockPhotoLibrary() async throws {
@@ -178,15 +212,15 @@ private func createTestPNG(at url: URL) throws {
     let colorSpace = CGColorSpaceCreateDeviceRGB()
     let context = CGContext(
         data: nil,
-        width: 32,
-        height: 32,
+        width: 200,
+        height: 100,
         bitsPerComponent: 8,
         bytesPerRow: 0,
         space: colorSpace,
         bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue
     )!
     context.setFillColor(CGColor(red: 0.2, green: 0.4, blue: 0.8, alpha: 1.0))
-    context.fill(CGRect(x: 0, y: 0, width: 32, height: 32))
+    context.fill(CGRect(x: 0, y: 0, width: 200, height: 100))
     let cgImage = context.makeImage()!
 
     let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil)!

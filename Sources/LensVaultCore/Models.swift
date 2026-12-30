@@ -18,6 +18,7 @@ public struct MediaItem: Identifiable, Codable, Equatable, Sendable {
     public let isFavorite: Bool
     public let isScreenshot: Bool
     public let isVideo: Bool
+    public let isHidden: Bool
     public let ocrText: String
     public let transcriptText: String
     public let createdAt: Date
@@ -36,6 +37,7 @@ public struct MediaItem: Identifiable, Codable, Equatable, Sendable {
         isFavorite: Bool = false,
         isScreenshot: Bool = false,
         isVideo: Bool = false,
+        isHidden: Bool = false,
         ocrText: String = "",
         transcriptText: String = "",
         createdAt: Date = Date(),
@@ -53,6 +55,7 @@ public struct MediaItem: Identifiable, Codable, Equatable, Sendable {
         self.isFavorite = isFavorite
         self.isScreenshot = isScreenshot
         self.isVideo = isVideo
+        self.isHidden = isHidden
         self.ocrText = ocrText
         self.transcriptText = transcriptText
         self.createdAt = createdAt

@@ -2,6 +2,7 @@ import AppKit
 import Carbon
 import ImageIO
 import LensVaultCore
+import LocalAuthentication
 import Photos
 import SwiftUI
 import UniformTypeIdentifiers
@@ -14,6 +15,7 @@ enum SidebarFilter: String, CaseIterable, Identifiable {
     case favorites = "Favorites"
     case duplicates = "Duplicates"
     case watchedFolders = "Watched Folders"
+    case hidden = "Hidden"
 
     var id: String { rawValue }
 }
@@ -42,28 +44,28 @@ final class ThumbnailLoader {
         }
 
         queue.async { [weak self] in
-            let image: NSImage?
-            switch item.sourceType {
-            case .filesystem:
-                if let path = item.filePath {
-                    image = Self.makeLocalThumbnail(url: URL(fileURLWithPath: path), maxPixelSize: maxPixelSize)
-                } else {
-                    image = nil
-                }
-            case .photokit:
-                if let phID = item.phAssetLocalIdentifier {
-                    image = Self.makePhotoKitThumbnail(localIdentifier: phID, maxPixelSize: maxPixelSize)
-                } else {
-                    image = nil
-                }
-            }
-
+            let image = Self.loadImageSync(for: item, maxPixelSize: maxPixelSize)
             if let image {
                 self?.cache.setObject(image, forKey: key)
             }
             DispatchQueue.main.async {
                 completion(image)
             }
+        }
+    }
+
+    static func loadImageSync(for item: MediaItem, maxPixelSize: Int) -> NSImage? {
+        switch item.sourceType {
+        case .filesystem:
+            guard let path = item.filePath else { return nil }
+            let url = URL(fileURLWithPath: path)
+            if maxPixelSize <= 0 {
+                return NSImage(contentsOf: url)
+            }
+            return makeLocalThumbnail(url: url, maxPixelSize: maxPixelSize)
+        case .photokit:
+            guard let phID = item.phAssetLocalIdentifier else { return nil }
+            return makePhotoKitThumbnail(localIdentifier: phID, maxPixelSize: max(320, maxPixelSize))
         }
     }
 
@@ -87,7 +89,7 @@ final class ThumbnailLoader {
         let options = PHImageRequestOptions()
         options.isSynchronous = true
         options.isNetworkAccessAllowed = false
-        options.deliveryMode = .opportunistic
+        options.deliveryMode = .highQualityFormat
         options.resizeMode = .fast
 
         var result: NSImage?
@@ -109,12 +111,19 @@ final class ThumbnailLoader {
 @MainActor
 final class LensVaultViewModel: ObservableObject {
     @Published var selectedFilter: SidebarFilter = .all {
-        didSet { reloadItems() }
+        didSet {
+            if oldValue == .hidden && selectedFilter != .hidden {
+                isHiddenUnlocked = false
+            }
+            reloadItems()
+        }
     }
     @Published var viewMode: ViewMode = .grid
     @Published var searchQuery: String = ""
     @Published var items: [MediaItem] = []
     @Published var selectedItemIDs: Set<String> = []
+    @Published var quickSearchSelectedIndex: Int = 0
+    @Published var isHiddenUnlocked: Bool = false
     @Published var previewItem: MediaItem?
     @Published var duplicateGroups: [DuplicateGroup] = []
     @Published var watchedFolders: [String] = []
@@ -136,6 +145,81 @@ final class LensVaultViewModel: ObservableObject {
         } catch {
             self.statusMessage = "DB init error: \(error.localizedDescription)"
         }
+    }
+
+    func unlockHiddenAlbum() {
+        let context = LAContext()
+        var error: NSError?
+        guard context.canEvaluatePolicy(.deviceOwnerAuthentication, error: &error) else {
+            statusMessage = "Touch ID / Mac authentication unavailable: \(error?.localizedDescription ?? "unknown")"
+            return
+        }
+
+        context.evaluatePolicy(
+            .deviceOwnerAuthentication,
+            localizedReason: "Unlock LensVault Hidden Album"
+        ) { [weak self] success, authError in
+            DispatchQueue.main.async {
+                guard let self else { return }
+                if success {
+                    self.isHiddenUnlocked = true
+                    self.statusMessage = "Hidden Album unlocked."
+                    self.reloadItems()
+                } else {
+                    self.isHiddenUnlocked = false
+                    self.statusMessage = "Unlock cancelled: \(authError?.localizedDescription ?? "authentication failed")"
+                }
+            }
+        }
+    }
+
+    func setItemHidden(_ item: MediaItem, hidden: Bool) {
+        guard let store else { return }
+        do {
+            try store.setHidden(id: item.id, hidden: hidden)
+            selectedItemIDs.remove(item.id)
+            statusMessage = hidden ? "Moved \(item.filename) to Hidden Album." : "Restored \(item.filename) from Hidden Album."
+            reloadItems()
+        } catch {
+            statusMessage = "Failed to update hidden state: \(error.localizedDescription)"
+        }
+    }
+
+    func copyImageToPasteboard(_ item: MediaItem) -> Bool {
+        guard let image = ThumbnailLoader.loadImageSync(for: item, maxPixelSize: 2048) else {
+            statusMessage = "Could not load local image for \(item.filename)."
+            return false
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.writeObjects([image])
+        statusMessage = "Copied image \(item.filename) to clipboard."
+        return true
+    }
+
+    func copyOCRTextToPasteboard(_ item: MediaItem) -> Bool {
+        let text = item.ocrText.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !text.isEmpty else {
+            statusMessage = "No OCR text found on \(item.filename)."
+            return false
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        statusMessage = "Copied OCR text from \(item.filename) to clipboard."
+        return true
+    }
+
+    func moveQuickSearchSelection(delta: Int) {
+        guard !items.isEmpty else {
+            quickSearchSelectedIndex = 0
+            return
+        }
+        let next = max(0, min(items.count - 1, quickSearchSelectedIndex + delta))
+        quickSearchSelectedIndex = next
+    }
+
+    var quickSearchSelectedItem: MediaItem? {
+        guard items.indices.contains(quickSearchSelectedIndex) else { return items.first }
+        return items[quickSearchSelectedIndex]
     }
 
     func addWatchedFolder() {
@@ -259,18 +343,18 @@ final class LensVaultViewModel: ObservableObject {
             return URL(fileURLWithPath: path)
         }
         guard !localURLs.isEmpty else {
-            statusMessage = "Select one or more local images to export as PDF."
+            statusMessage = "Select one or more local images to export as searchable PDF."
             return
         }
 
         let savePanel = NSSavePanel()
         savePanel.allowedContentTypes = [.pdf]
-        savePanel.nameFieldStringValue = "LensVault-Export.pdf"
+        savePanel.nameFieldStringValue = "LensVault-Searchable.pdf"
         guard savePanel.runModal() == .OK, let destURL = savePanel.url else { return }
 
         do {
-            try PDFExporter.combineImages(localURLs, to: destURL)
-            statusMessage = "Exported \(localURLs.count) image(s) to \(destURL.lastPathComponent)."
+            try PDFExporter.combineImages(localURLs, to: destURL, embedSearchableOCR: true)
+            statusMessage = "Exported \(localURLs.count) image(s) to searchable PDF \(destURL.lastPathComponent)."
         } catch {
             statusMessage = "PDF export failed: \(error.localizedDescription)"
         }
@@ -296,6 +380,16 @@ final class LensVaultViewModel: ObservableObject {
     func reloadItems() {
         guard let store else { return }
         do {
+            if selectedFilter == .hidden {
+                guard isHiddenUnlocked else {
+                    items = []
+                    return
+                }
+                items = try store.fetchHiddenItems(limit: 300)
+                quickSearchSelectedIndex = 0
+                return
+            }
+
             if selectedFilter == .duplicates {
                 duplicateGroups = try store.findDuplicateGroups()
             } else {
@@ -304,9 +398,9 @@ final class LensVaultViewModel: ObservableObject {
 
             let baseItems: [MediaItem]
             if searchQuery.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                baseItems = try store.fetchAll(limit: 300)
+                baseItems = try store.fetchAll(limit: 300, includeHidden: false)
             } else {
-                let hits = try store.searchFTS(query: searchQuery, limit: 150)
+                let hits = try store.searchFTS(query: searchQuery, limit: 150, includeHidden: false)
                 baseItems = try hits.compactMap { try store.fetchItem(id: $0.id) }
             }
 
@@ -326,7 +420,10 @@ final class LensVaultViewModel: ObservableObject {
                 items = baseItems.filter { dupIDs.contains($0.id) }
             case .watchedFolders:
                 items = baseItems.filter { $0.sourceType == .filesystem }
+            case .hidden:
+                items = []
             }
+            quickSearchSelectedIndex = 0
         } catch {
             statusMessage = "Search error: \(error.localizedDescription)"
         }
@@ -393,26 +490,70 @@ final class LensVaultViewModel: ObservableObject {
     }
 }
 
-/// Non-activating NSPanel overlay for global Quick Search (Cmd+Shift+Space).
+/// Non-activating NSPanel overlay for global Quick Search (Cmd+Shift+Space) with keyboard nav & Return-to-Copy.
 @MainActor
 final class QuickSearchPanelController {
     private var panel: NSPanel?
+    private var keyMonitor: Any?
 
     func toggle(viewModel: LensVaultViewModel) {
         if let panel, panel.isVisible {
-            panel.orderOut(nil)
+            close()
             return
         }
 
         let panel = self.panel ?? makePanel(viewModel: viewModel)
         self.panel = panel
+        viewModel.quickSearchSelectedIndex = 0
         panel.center()
-        panel.orderFrontRegardless()
+        panel.makeKeyAndOrderFront(nil)
+        installKeyMonitor(viewModel: viewModel)
+    }
+
+    func close() {
+        panel?.orderOut(nil)
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+            self.keyMonitor = nil
+        }
+    }
+
+    private func installKeyMonitor(viewModel: LensVaultViewModel) {
+        if let keyMonitor {
+            NSEvent.removeMonitor(keyMonitor)
+        }
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self, weak viewModel] event in
+            guard let self, let viewModel, self.panel?.isVisible == true else { return event }
+            switch event.keyCode {
+            case 125: // Down arrow
+                viewModel.moveQuickSearchSelection(delta: 1)
+                return nil
+            case 126: // Up arrow
+                viewModel.moveQuickSearchSelection(delta: -1)
+                return nil
+            case 36: // Return
+                if let item = viewModel.quickSearchSelectedItem {
+                    if event.modifierFlags.contains(.command) {
+                        _ = viewModel.copyOCRTextToPasteboard(item)
+                    } else {
+                        _ = viewModel.copyImageToPasteboard(item)
+                    }
+                    self.close()
+                    return nil
+                }
+                return event
+            case 53: // Escape
+                self.close()
+                return nil
+            default:
+                return event
+            }
+        }
     }
 
     private func makePanel(viewModel: LensVaultViewModel) -> NSPanel {
         let panel = NSPanel(
-            contentRect: NSRect(x: 0, y: 0, width: 640, height: 420),
+            contentRect: NSRect(x: 0, y: 0, width: 640, height: 440),
             styleMask: [.titled, .closable, .nonactivatingPanel, .fullSizeContentView],
             backing: .buffered,
             defer: false
@@ -422,7 +563,9 @@ final class QuickSearchPanelController {
         panel.collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary]
         panel.titleVisibility = .hidden
         panel.titlebarAppearsTransparent = true
-        panel.contentView = NSHostingView(rootView: QuickSearchView(viewModel: viewModel))
+        panel.contentView = NSHostingView(rootView: QuickSearchView(viewModel: viewModel, onClose: { [weak self] in
+            self?.close()
+        }))
         return panel
     }
 }
@@ -567,6 +710,8 @@ struct MediaGridCard: View {
 
 struct PreviewSheetView: View {
     let item: MediaItem
+    let onCopyImage: () -> Void
+    let onCopyOCR: () -> Void
     @Environment(\.dismiss) private var dismiss
 
     var body: some View {
@@ -574,6 +719,10 @@ struct PreviewSheetView: View {
             HStack {
                 Text(item.filename).font(.headline)
                 Spacer()
+                Button("Copy Image") { onCopyImage() }
+                if !item.ocrText.isEmpty {
+                    Button("Copy OCR") { onCopyOCR() }
+                }
                 Button("Close") { dismiss() }
             }
 
@@ -584,6 +733,7 @@ struct PreviewSheetView: View {
                 Label(item.sourceType.rawValue, systemImage: item.sourceType == .photokit ? "photo.on.rectangle" : "folder")
                 if item.hasFaces { Label("Faces detected", systemImage: "face.smiling") }
                 if item.isICloudOnly { Label("iCloud-only", systemImage: "icloud") }
+                if item.isHidden { Label("Hidden", systemImage: "lock.fill") }
             }
             .font(.caption)
             .foregroundStyle(.secondary)
@@ -604,41 +754,66 @@ struct PreviewSheetView: View {
             }
         }
         .padding()
-        .frame(width: 640, height: 580)
+        .frame(width: 660, height: 590)
     }
 }
 
 struct QuickSearchView: View {
     @ObservedObject var viewModel: LensVaultViewModel
+    let onClose: () -> Void
 
     var body: some View {
-        VStack(spacing: 12) {
+        VStack(spacing: 10) {
             TextField("Search photos, OCR text, or video transcripts...", text: $viewModel.searchQuery)
                 .textFieldStyle(.roundedBorder)
                 .onChange(of: viewModel.searchQuery) { _, _ in
                     viewModel.reloadItems()
                 }
 
-            List(viewModel.items) { item in
-                HStack(spacing: 10) {
-                    ThumbnailImageView(item: item, maxPixelSize: 96)
-                        .frame(width: 40, height: 40)
-                    VStack(alignment: .leading, spacing: 2) {
-                        Text(item.filename).font(.headline).lineLimit(1)
-                        if !item.ocrText.isEmpty {
-                            Text(item.ocrText.replacingOccurrences(of: "\n", with: " "))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                                .lineLimit(1)
+            ScrollView {
+                LazyVStack(spacing: 6) {
+                    ForEach(Array(viewModel.items.enumerated()), id: \.element.id) { index, item in
+                        let isHighlighted = (index == viewModel.quickSearchSelectedIndex)
+                        HStack(spacing: 10) {
+                            ThumbnailImageView(item: item, maxPixelSize: 96)
+                                .frame(width: 40, height: 40)
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text(item.filename).font(.headline).lineLimit(1)
+                                if !item.ocrText.isEmpty {
+                                    Text(item.ocrText.replacingOccurrences(of: "\n", with: " "))
+                                        .font(.caption)
+                                        .foregroundStyle(.secondary)
+                                        .lineLimit(1)
+                                }
+                            }
+                            Spacer()
+                            Text(item.sourceType.rawValue).font(.caption).foregroundStyle(.secondary)
+                        }
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 8)
+                                .fill(isHighlighted ? Color.accentColor.opacity(0.22) : Color.clear)
+                        )
+                        .contentShape(Rectangle())
+                        .onTapGesture {
+                            viewModel.quickSearchSelectedIndex = index
+                            _ = viewModel.copyImageToPasteboard(item)
+                            onClose()
                         }
                     }
-                    Spacer()
-                    Text(item.sourceType.rawValue).font(.caption).foregroundStyle(.secondary)
                 }
+            }
+
+            HStack {
+                Text("↑↓ Navigate  •  ↵ Copy Image  •  ⌘↵ Copy OCR Text  •  Esc Close")
+                    .font(.caption2)
+                    .foregroundStyle(.secondary)
+                Spacer()
             }
         }
         .padding()
-        .frame(minWidth: 560, minHeight: 360)
+        .frame(minWidth: 580, minHeight: 380)
     }
 }
 
@@ -649,7 +824,14 @@ struct ContentView: View {
     var body: some View {
         NavigationSplitView {
             List(SidebarFilter.allCases, selection: $viewModel.selectedFilter) { filter in
-                Text(filter.rawValue).tag(filter)
+                HStack {
+                    if filter == .hidden {
+                        Image(systemName: viewModel.isHiddenUnlocked ? "lock.open.fill" : "lock.fill")
+                            .foregroundStyle(.secondary)
+                    }
+                    Text(filter.rawValue)
+                }
+                .tag(filter)
             }
             .navigationTitle("LensVault")
         } detail: {
@@ -678,7 +860,7 @@ struct ContentView: View {
                     }
                     .disabled(viewModel.isIndexing)
 
-                    Button("Export PDF") {
+                    Button("Searchable PDF") {
                         viewModel.exportSelectedToPDF()
                     }
                     .disabled(viewModel.selectedItemIDs.isEmpty)
@@ -688,11 +870,32 @@ struct ContentView: View {
                     .font(.caption)
                     .foregroundStyle(.secondary)
 
-                if viewModel.items.isEmpty {
+                if viewModel.selectedFilter == .hidden && !viewModel.isHiddenUnlocked {
+                    VStack(spacing: 14) {
+                        Image(systemName: "lock.shield.fill")
+                            .font(.system(size: 44))
+                            .foregroundStyle(.secondary)
+                        Text("Hidden Album is Locked")
+                            .font(.title3)
+                            .fontWeight(.semibold)
+                        Text("Hidden items are excluded from timeline, Quick Search, and MCP queries.")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                        Button("Unlock with Touch ID / Password") {
+                            viewModel.unlockHiddenAlbum()
+                        }
+                        .buttonStyle(.borderedProminent)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                } else if viewModel.items.isEmpty {
                     ContentUnavailableView(
-                        "No Indexed Media Yet",
-                        systemImage: "photo.on.rectangle.angled",
-                        description: Text("Add a local folder or click Sync Photos to begin zero-import indexing.")
+                        viewModel.selectedFilter == .hidden ? "No Hidden Items" : "No Indexed Media Yet",
+                        systemImage: viewModel.selectedFilter == .hidden ? "eye.slash" : "photo.on.rectangle.angled",
+                        description: Text(
+                            viewModel.selectedFilter == .hidden
+                                ? "Right-click any photo or screenshot and choose Hide Item to store it here."
+                                : "Add a local folder or click Sync Photos to begin zero-import indexing."
+                        )
                     )
                 } else if viewModel.viewMode == .grid {
                     ScrollView {
@@ -752,13 +955,27 @@ struct ContentView: View {
         }
         .frame(minWidth: 960, minHeight: 620)
         .sheet(item: $viewModel.previewItem) { item in
-            PreviewSheetView(item: item)
+            PreviewSheetView(
+                item: item,
+                onCopyImage: { _ = viewModel.copyImageToPasteboard(item) },
+                onCopyOCR: { _ = viewModel.copyOCRTextToPasteboard(item) }
+            )
         }
     }
 
     @ViewBuilder
     private func itemContextMenu(for item: MediaItem) -> some View {
         Button("Preview & OCR Text") { viewModel.previewItem = item }
+        Button("Copy Image") { _ = viewModel.copyImageToPasteboard(item) }
+        if !item.ocrText.isEmpty {
+            Button("Copy OCR Text") { _ = viewModel.copyOCRTextToPasteboard(item) }
+        }
+        Divider()
+        if item.isHidden {
+            Button("Unhide Item") { viewModel.setItemHidden(item, hidden: false) }
+        } else {
+            Button("Hide Item (Touch ID Album)") { viewModel.setItemHidden(item, hidden: true) }
+        }
         if item.filePath != nil {
             Divider()
             Button("Reveal in Finder") { viewModel.revealInFinder(item) }

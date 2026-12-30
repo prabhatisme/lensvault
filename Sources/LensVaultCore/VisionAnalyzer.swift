@@ -2,13 +2,26 @@ import CoreGraphics
 import Foundation
 import Vision
 
+public struct OCRTextBlock: Equatable, Sendable {
+    public let text: String
+    /// Normalized Vision bounding box (0...1, origin at bottom-left — matches PDF coordinates).
+    public let boundingBox: CGRect
+
+    public init(text: String, boundingBox: CGRect) {
+        self.text = text
+        self.boundingBox = boundingBox
+    }
+}
+
 public struct VisionAnalysisResult: Equatable, Sendable {
     public let ocrText: String
     public let hasFaces: Bool
+    public let blocks: [OCRTextBlock]
 
-    public init(ocrText: String, hasFaces: Bool) {
+    public init(ocrText: String, hasFaces: Bool, blocks: [OCRTextBlock] = []) {
         self.ocrText = ocrText
         self.hasFaces = hasFaces
+        self.blocks = blocks
     }
 }
 
@@ -24,11 +37,18 @@ public enum VisionAnalyzer {
         return try performAnalysis(with: handler)
     }
 
+    public static func recognizeTextBlocks(at url: URL) throws -> [OCRTextBlock] {
+        try analyzeImage(at: url).blocks
+    }
+
     private static func performAnalysis(with handler: VNImageRequestHandler) throws -> VisionAnalysisResult {
-        var recognizedLines: [String] = []
+        var blocks: [OCRTextBlock] = []
         let textRequest = VNRecognizeTextRequest { request, _ in
             guard let observations = request.results as? [VNRecognizedTextObservation] else { return }
-            recognizedLines = observations.compactMap { $0.topCandidates(1).first?.string }
+            blocks = observations.compactMap { obs in
+                guard let candidate = obs.topCandidates(1).first else { return nil }
+                return OCRTextBlock(text: candidate.string, boundingBox: obs.boundingBox)
+            }
         }
         textRequest.recognitionLevel = .accurate
         textRequest.usesLanguageCorrection = true
@@ -38,7 +58,7 @@ public enum VisionAnalyzer {
         try handler.perform([textRequest, faceRequest])
 
         let hasFaces = (faceRequest.results?.isEmpty == false)
-        let ocrText = recognizedLines.joined(separator: "\n")
-        return VisionAnalysisResult(ocrText: ocrText, hasFaces: hasFaces)
+        let ocrText = blocks.map(\.text).joined(separator: "\n")
+        return VisionAnalysisResult(ocrText: ocrText, hasFaces: hasFaces, blocks: blocks)
     }
 }
